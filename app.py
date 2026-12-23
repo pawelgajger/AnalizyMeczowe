@@ -1,14 +1,11 @@
 import os
 import requests
-import sqlite3
-import pandas as pd
-import numpy as np
-import joblib
-from datetime import datetime
 from dotenv import load_dotenv
 import google.generativeai as genai
 import streamlit as st
-from streamlit_searchbox import st_searchbox # NOWY IMPORT
+from streamlit_searchbox import st_searchbox
+
+from cechy import DB_NAME, MODEL_FILENAME, Historia, liczba, prognozuj, wczytaj_mecze, wczytaj_model
 
 # --- Konfiguracja strony Streamlit ---
 st.set_page_config(page_title="⚽ AI Football Predictor", layout="wide")
@@ -27,39 +24,16 @@ if GEMINI_API_KEY:
 else:
     ai_model = None
 
-# --- Wczytywanie modeli i danych ---
-@st.cache_resource
-def load_models():
-    return joblib.load('xgboost_model.joblib'), joblib.load('scaler.joblib')
+# --- Wczytywanie modelu i danych ---
+# Czas modyfikacji pliku jest kluczem cache: po pobraniu danych lub treningu
+# aplikacja sama wczyta nową wersję.
+@st.cache_resource(max_entries=1)
+def load_model(zmieniono):
+    return wczytaj_model()
 
-@st.cache_data
-def load_all_historical_data():
-    conn = sqlite3.connect("sports_data.db")
-    query = """
-    SELECT 
-        m.match_id, m.match_date, m.home_team_id, m.away_team_id, m.home_goals, m.away_goals,
-        s_home.possession AS home_possession, s_home.shots_on_goal AS home_shots_on_goal, 
-        s_home.shots_total AS home_shots_total, s_home.corners AS home_corners, s_home.expected_goals AS home_xg,
-        s_away.possession AS away_possession, s_away.shots_on_goal AS away_shots_on_goal, 
-        s_away.shots_total AS away_shots_total, s_away.corners AS away_corners, s_away.expected_goals AS away_xg
-    FROM matches m
-    LEFT JOIN match_stats s_home ON m.match_id = s_home.match_id AND m.home_team_id = s_home.team_id
-    LEFT JOIN match_stats s_away ON m.match_id = s_away.match_id AND m.away_team_id = s_away.team_id
-    """
-    df = pd.read_sql_query(query, conn)
-    conn.close()
-    
-    df['match_date'] = pd.to_datetime(df['match_date'])
-    df = df.sort_values(by='match_date').fillna(0)
-
-    def get_result(row):
-        if row['home_goals'] > row['away_goals']: return 2
-        elif row['home_goals'] == row['away_goals']: return 1
-        else: return 0
-    df['result'] = df.apply(get_result, axis=1)
-    df['home_points'] = df['result'].apply(lambda x: 3 if x == 2 else (1 if x == 1 else 0))
-    df['away_points'] = df['result'].apply(lambda x: 3 if x == 0 else (1 if x == 1 else 0))
-    return df
+@st.cache_resource(max_entries=1)
+def load_historia(zmieniono):
+    return Historia.z_meczow(wczytaj_mecze())
 
 # --- NOWA FUNKCJA WYSZUKIWANIA DLA DROPDOWNA ---
 def search_teams_api(searchterm: str):
@@ -70,7 +44,7 @@ def search_teams_api(searchterm: str):
     url = f"https://{API_HOST}/teams"
     params = {'search': searchterm}
     try:
-        response = requests.get(url, headers=headers, params=params)
+        response = requests.get(url, headers=headers, params=params, timeout=15)
         response.raise_for_status()
         data = response.json()
         teams = data.get('response', [])
@@ -84,52 +58,13 @@ def search_teams_api(searchterm: str):
         print(f"Błąd wyszukiwania: {e}")
         return []
 
-# --- Funkcje analityczne ML ---
-def get_rolling_averages(all_matches_df, team_id, match_date, n_matches=5):
-    team_matches = all_matches_df[
-        ((all_matches_df['home_team_id'] == team_id) | (all_matches_df['away_team_id'] == team_id)) &
-        (all_matches_df['match_date'] < match_date)
-    ].tail(n_matches)
-    if len(team_matches) < n_matches:
-        return pd.Series([0] * 8) 
-    avg_points, avg_goals_scored, avg_goals_conceded, avg_possession, avg_shots_on_goal, avg_shots_total, avg_corners, avg_xg = 0, 0, 0, 0, 0, 0, 0, 0
-    for _, row in team_matches.iterrows():
-        if row['home_team_id'] == team_id:
-            avg_points += row['home_points']
-            avg_goals_scored += row['home_goals']
-            avg_goals_conceded += row['away_goals']
-            avg_possession += row['home_possession']
-            avg_shots_on_goal += row['home_shots_on_goal']
-            avg_shots_total += row['home_shots_total']
-            avg_corners += row['home_corners']
-            avg_xg += row['home_xg'] 
-        else:
-            avg_points += row['away_points']
-            avg_goals_scored += row['away_goals']
-            avg_goals_conceded += row['home_goals']
-            avg_possession += row['away_possession']
-            avg_shots_on_goal += row['away_shots_on_goal']
-            avg_shots_total += row['away_shots_total']
-            avg_corners += row['away_corners']
-            avg_xg += row['away_xg'] 
-    num_games = len(team_matches)
-    return pd.Series([avg_points/num_games, avg_goals_scored/num_games, avg_goals_conceded/num_games, avg_possession/num_games, avg_shots_on_goal/num_games, avg_shots_total/num_games, avg_corners/num_games, avg_xg/num_games])
-
-def get_h2h_stats(all_matches_df, home_team_id, away_team_id, match_date):
-    h2h_matches = all_matches_df[(all_matches_df['home_team_id'] == home_team_id) & (all_matches_df['away_team_id'] == away_team_id) & (all_matches_df['match_date'] < match_date)]
-    if len(h2h_matches) == 0: return 0.5, 0, 0, 0, 0 
-    home_wins = h2h_matches[h2h_matches['result'] == 2].shape[0]
-    draws = h2h_matches[h2h_matches['result'] == 1].shape[0]
-    away_wins = h2h_matches[h2h_matches['result'] == 0].shape[0]
-    return home_wins / len(h2h_matches), len(h2h_matches), home_wins, draws, away_wins
-
 # --- GUI Streamlit ---
 st.title("⚽ AI Football Predictor & Analyst")
 st.markdown("Zacznij wpisywać nazwę drużyny (minimum 3 litery), a po chwili pojawi się lista podpowiedzi.")
 
 try:
-    model, scaler = load_models()
-    historical_data = load_all_historical_data()
+    model = load_model(os.path.getmtime(MODEL_FILENAME))
+    historia = load_historia(os.path.getmtime(DB_NAME))
 except Exception as e:
     st.error(f"Błąd ładowania modeli lub bazy danych: {e}")
     st.stop()
@@ -161,35 +96,40 @@ if st.button("Analizuj Mecz 🚀", use_container_width=True):
         away_id, away_name = away_team_data
 
         with st.spinner('Przetwarzanie danych historycznych i analizowanie...'):
-            current_date = pd.Timestamp.now(tz='UTC')
-            home_form = get_rolling_averages(historical_data, home_id, current_date)
-            away_form = get_rolling_averages(historical_data, away_id, current_date)
-            h2h_perc, h2h_matches_count, h2h_home, h2h_draw, h2h_away = get_h2h_stats(historical_data, home_id, away_id, current_date)
-
-            features = [home_form[0], home_form[1], home_form[2], home_form[3], home_form[4], home_form[5], home_form[6], home_form[7],
-                        away_form[0], away_form[1], away_form[2], away_form[3], away_form[4], away_form[5], away_form[6], away_form[7], h2h_perc]
-            
-            features_scaled = scaler.transform([features])
-            probabilities = model.predict_proba(features_scaled)[0]
+            try:
+                w = prognozuj(model, historia, home_id, away_id, home_name, away_name)
+            except ValueError as e:
+                st.warning(str(e))
+                st.stop()
 
             # --- WYŚWIETLANIE WYNIKÓW ---
             st.divider()
             st.subheader(f"🏟️ {home_name} vs {away_name}")
-            
-            st.markdown("### 📊 Predykcja Modelu XGBoost")
-            col_p1, col_p2, col_p3 = st.columns(3)
-            col_p1.metric(f"Wygrana {home_name}", f"{probabilities[2]*100:.1f}%")
-            col_p2.metric("Remis", f"{probabilities[1]*100:.1f}%")
-            col_p3.metric(f"Wygrana {away_name}", f"{probabilities[0]*100:.1f}%")
+            for ostrzezenie in w["ostrzezenia"]:
+                st.warning(ostrzezenie)
 
-            st.progress(float(probabilities[2]), text=f"Szansa {home_name}")
+            st.markdown("### 📊 Predykcja modelu")
+            col_p1, col_p2, col_p3 = st.columns(3)
+            col_p1.metric(f"Wygrana {home_name}", f"{w['dom']*100:.1f}%")
+            col_p2.metric("Remis", f"{w['remis']*100:.1f}%")
+            col_p3.metric(f"Wygrana {away_name}", f"{w['gosc']*100:.1f}%")
+
+            st.progress(w["dom"], text=f"Szansa {home_name}")
+
+            fd, fg = w["forma_dom"], w["forma_gosc"]
+            _, h2h_home, h2h_draw, h2h_away = w["h2h"]
+            st.caption(f"Elo: {w['elo_dom']:.0f} – {w['elo_gosc']:.0f} · "
+                       f"śr. gole (5 meczów): {liczba(fd['goals_scored'])} – {liczba(fg['goals_scored'])} · "
+                       f"śr. xG: {liczba(fd['xg'])} – {liczba(fg['xg'])}")
 
             st.markdown("### 🤖 Komentarz Eksperta AI (Gemini)")
             if ai_model:
-                prompt = f"Jako ekspert piłkarski przeanalizuj mecz {home_name} vs {away_name}. Szanse z mojego modelu: Wygrywa {home_name} ({probabilities[2]*100:.1f}%), Remis ({probabilities[1]*100:.1f}%), Wygrywa {away_name} ({probabilities[0]*100:.1f}%). Śr gole {home_name}: {home_form[1]:.2f}, xG: {home_form[7]:.2f}. Śr gole {away_name}: {away_form[1]:.2f}, xG: {away_form[7]:.2f}. H2H wygrane: {h2h_home}-{h2h_draw}-{h2h_away}. Krótki komentarz analityczny."
-                response = ai_model.generate_content(prompt)
-                st.info(response.text)
+                prompt = f"Jako ekspert piłkarski przeanalizuj mecz {home_name} vs {away_name}. Szanse z mojego modelu: Wygrywa {home_name} ({w['dom']*100:.1f}%), Remis ({w['remis']*100:.1f}%), Wygrywa {away_name} ({w['gosc']*100:.1f}%). Elo: {w['elo_dom']:.0f} vs {w['elo_gosc']:.0f}. Śr gole {home_name}: {liczba(fd['goals_scored'])}, xG: {liczba(fd['xg'])}. Śr gole {away_name}: {liczba(fg['goals_scored'])}, xG: {liczba(fg['xg'])}. H2H (wygrane-remisy-porażki {home_name}): {h2h_home}-{h2h_draw}-{h2h_away}. Krótki komentarz analityczny. Nie wymyślaj dodatkowych statystyk."
+                try:
+                    st.info(ai_model.generate_content(prompt).text)
+                except Exception as e:
+                    st.warning(f"Komentarz AI niedostępny: {e}")
             else:
                 st.warning("Brak klucza Gemini API w .env")
 
-# uruchomienie skryptu -> streamlit run app.py 
+# uruchomienie skryptu -> streamlit run app.py

@@ -1,169 +1,237 @@
+"""Pobieranie meczów i statystyk z API-Football: python pobieranie_danych.py
+
+Można uruchamiać codziennie i przerwać w dowolnej chwili. Najpierw aktualizuje
+wyniki, potem uzupełnia brakujące statystyki od najnowszych meczów. Gdy skończy
+się dzienny limit zapytań, następne uruchomienie dokończy resztę.
+"""
 import os
-import requests
 import sqlite3
-import pandas as pd
 import time
+from datetime import datetime, timedelta, timezone
+
+import requests
 from dotenv import load_dotenv
-
-# --- KONFIGURACJA BEZPIECZNA ---
-load_dotenv()
-API_KEY = os.environ.get("FOOTBALL_API_KEY")
-
-if not API_KEY:
-    print("BŁĄD: Brak klucza FOOTBALL_API_KEY w pliku .env")
-    exit()
 
 API_HOST = "v3.football.api-sports.io"
 DB_NAME = "sports_data.db"
+ZAKONCZONE = {"FT", "AET", "PEN"}
+PRZERWA_S = 1
+PROBY = 3
+# API potrafi dodać statystyki z opóźnieniem; po tylu dniach przestajemy pytać.
+DNI_NA_STATYSTYKI = 7
 
-headers = {
-    'x-rapidapi-host': API_HOST,
-    'x-rapidapi-key': API_KEY
+LIGI = {
+    39: [2023, 2024, 2025, 2026],   # Premier League
+    140: [2023, 2024, 2025, 2026],  # La Liga
+    61: [2023, 2024, 2025, 2026],   # Ligue 1
+    135: [2023, 2024, 2025, 2026],  # Serie A
+    94: [2023, 2024, 2025, 2026],   # Primeira Liga (Portugalia)
+    78: [2023, 2024, 2025, 2026],   # Bundesliga
+    106: [2023, 2024, 2025, 2026],  # Ekstraklasa
+    2: [2023, 2024, 2025, 2026],    # Liga Mistrzów
+    3: [2023, 2024, 2025, 2026],    # Liga Europy
+    848: [2023, 2024, 2025, 2026],  # Liga Konferencji
+    96: [2023, 2024, 2025, 2026],   # Puchar Portugalii (wcześniej błędnie: kwalifikacje Euro)
+    # --- Reprezentacje ---
+    1: [2022, 2026],                # Mistrzostwa Świata
+    4: [2020, 2024],                # Euro
+    5: [2023, 2025, 2026],          # Liga Narodów UEFA
+    10: [2023, 2024, 2025, 2026],   # Mecze towarzyskie
+    32: [2025, 2026],               # Kwalifikacje MŚ (Europa)
+    38: [2023, 2024, 2025, 2026],   # Euro U21
+    850: [2023, 2024, 2025, 2026],  # Kwalifikacje Euro U21
 }
 
-def setup_database():
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    cursor.execute('''
+STATYSTYKI = ["Shots on Goal", "Total Shots", "Ball Possession", "Total passes",
+              "Fouls", "Corner Kicks", "expected_goals"]
+
+
+class BladApi(Exception):
+    """API odrzuciło to zapytanie (np. sezon poza planem)."""
+
+
+class StopApi(BladApi):
+    """Dalsze zapytania nie mają sensu: limit dzienny albo zły klucz."""
+
+
+def zapytaj(sciezka, params, klucz):
+    """Zwraca listę wyników. API zgłasza błędy także w odpowiedziach ze statusem 200."""
+    for _ in range(PROBY):
+        time.sleep(PRZERWA_S)
+        try:
+            r = requests.get(f"https://{API_HOST}/{sciezka}", params=params, timeout=30,
+                             headers={"x-rapidapi-host": API_HOST, "x-rapidapi-key": klucz})
+        except requests.RequestException as e:
+            print(f"Problem z połączeniem ({type(e).__name__}), ponawiam...")
+            time.sleep(5)
+            continue
+        if r.status_code in (401, 403):
+            raise StopApi(f"API odrzuciło klucz (HTTP {r.status_code}).")
+        if r.status_code == 429:
+            print("Limit zapytań na minutę, czekam 60 sekund...")
+            time.sleep(60)
+            continue
+        if r.status_code >= 500:
+            time.sleep(5)
+            continue
+        if r.status_code != 200:
+            raise BladApi(f"HTTP {r.status_code}")
+
+        dane = r.json()
+        bledy = dane.get("errors")
+        if not bledy:
+            return dane.get("response", [])
+        if isinstance(bledy, dict):
+            if "rateLimit" in bledy:
+                print("Limit zapytań na minutę, czekam 60 sekund...")
+                time.sleep(60)
+                continue
+            if {"requests", "token", "access"} & bledy.keys():
+                raise StopApi(str(bledy))
+        raise BladApi(str(bledy))
+    raise StopApi(f"Brak poprawnej odpowiedzi po {PROBY} próbach.")
+
+
+def setup_database(conn):
+    """Tworzy tabele i dodaje nową kolumnę w starszej bazie. Nie usuwa danych."""
+    conn.execute("""
     CREATE TABLE IF NOT EXISTS matches (
         match_id INTEGER PRIMARY KEY, league_id INTEGER, season INTEGER, match_date TEXT,
         home_team_id INTEGER, away_team_id INTEGER, home_goals INTEGER, away_goals INTEGER
-    )
-    ''')
-    cursor.execute('''
+    )""")
+    conn.execute("""
     CREATE TABLE IF NOT EXISTS match_stats (
         stat_id INTEGER PRIMARY KEY AUTOINCREMENT, match_id INTEGER, team_id INTEGER,
         shots_on_goal INTEGER, shots_total INTEGER, possession INTEGER, passes INTEGER,
         fouls INTEGER, corners INTEGER, expected_goals REAL,
         FOREIGN KEY(match_id) REFERENCES matches(match_id)
-    )
-    ''')
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_stats_match ON match_stats(match_id)")
+    kolumny = {w[1] for w in conn.execute("PRAGMA table_info(matches)")}
+    if "stats_unavailable" not in kolumny:
+        # 1 = API nie ma statystyk tego meczu, nie pytaj ponownie
+        conn.execute("ALTER TABLE matches ADD COLUMN stats_unavailable INTEGER NOT NULL DEFAULT 0")
     conn.commit()
-    conn.close()
-    print(f"Baza danych '{DB_NAME}' gotowa.")
+
 
 def find_stat(stats_list, stat_name):
-    if not stats_list: return 0
-    for stat in stats_list:
-        if stat['type'] == stat_name:
-            value = stat['value']
-            if value is None or value == "": return 0
-            if stat_name == 'expected_goals':
-                try: return float(value)
-                except ValueError: return 0
-            if isinstance(value, str) and '%' in value:
-                return int(value.replace('%', ''))
-            return value
-    return 0
+    """Wartość statystyki albo None, gdy jej brakuje (brak danych to nie zero)."""
+    for stat in stats_list or []:
+        if stat["type"] == stat_name:
+            wartosc = stat["value"]
+            if wartosc is None or wartosc == "":
+                return None
+            try:
+                liczba = float(str(wartosc).replace("%", ""))
+            except ValueError:
+                return None
+            return liczba if stat_name == "expected_goals" else int(liczba)
+    return None
 
-def fetch_matches_by_league(league_id, season):
-    print(f"\n--- Pobieranie: Liga {league_id}, Sezon {season} ---")
-    url_matches = f"https://{API_HOST}/fixtures"
-    params_matches = {'league': league_id, 'season': season}
-    
-    try:
-        response = requests.get(url_matches, headers=headers, params=params_matches)
-        response.raise_for_status()
-        json_response = response.json()
-        
-        matches = json_response.get('response', [])
-        if not matches:
-            print("Nie znaleziono meczów.")
-            return True 
 
-        conn = sqlite3.connect(DB_NAME)
-        cursor = conn.cursor()
+def zapisz_mecze(conn, league_id, season, mecze):
+    """Zapisuje zakończone mecze, a w już zapisanych poprawia datę i wynik."""
+    ile = 0
+    for m in mecze:
+        gole = m["goals"]
+        if m["fixture"]["status"]["short"] not in ZAKONCZONE or None in (gole["home"], gole["away"]):
+            continue
+        conn.execute("""
+        INSERT INTO matches (match_id, league_id, season, match_date,
+                             home_team_id, away_team_id, home_goals, away_goals)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(match_id) DO UPDATE SET
+            match_date = excluded.match_date,
+            home_goals = excluded.home_goals, away_goals = excluded.away_goals
+        """, (m["fixture"]["id"], league_id, season, m["fixture"]["date"],
+              m["teams"]["home"]["id"], m["teams"]["away"]["id"], gole["home"], gole["away"]))
+        ile += 1
+    conn.commit()
+    return ile
 
-        for match_counter, match in enumerate(matches):
-            fixture_id = match['fixture']['id']
-            cursor.execute("SELECT 1 FROM matches WHERE match_id = ?", (fixture_id,))
-            if cursor.fetchone():
-                continue # Pomijamy mecze już zapisane
-                
-            m = match['fixture']
-            t = match['teams']
-            g = match['goals']
-            
-            if g['home'] is None or g['away'] is None:
-                continue # Pomijamy mecze, które się nie odbyły
-                
-            cursor.execute('''
-            INSERT INTO matches (match_id, league_id, season, match_date, home_team_id, away_team_id, home_goals, away_goals)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (fixture_id, league_id, season, m['date'], t['home']['id'], t['away']['id'], g['home'], g['away']))
-            
-            print(f"Pobieram statystyki meczu {fixture_id} [{match_counter+1}/{len(matches)}]")
-            
-            # Odporność na błędy i limity (Retry Logic)
-            max_retries = 3
-            for attempt in range(max_retries):
-                time.sleep(1) # Zwiększony odstęp ratunkowy dla API-Sports
-                url_stats = f"https://{API_HOST}/fixtures/statistics"
-                stats_response = requests.get(url_stats, headers=headers, params={'fixture': fixture_id})
-                
-                if stats_response.status_code == 429: 
-                    print("Limit zapytań! Czekam 60 sekund...")
-                    time.sleep(60)
-                    continue # Spróbuj ponownie
-                elif stats_response.status_code != 200:
-                    break # Inny błąd, przerywamy pętlę retries
-                
-                match_stats = stats_response.json().get('response', [])
-                for team_stats in match_stats:
-                    team_id = team_stats['team']['id']
-                    cursor.execute('''
-                    INSERT INTO match_stats (match_id, team_id, shots_on_goal, shots_total, possession, passes, fouls, corners, expected_goals)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ''', (fixture_id, team_id, 
-                          find_stat(team_stats['statistics'], 'Shots on Goal'),
-                          find_stat(team_stats['statistics'], 'Total Shots'),
-                          find_stat(team_stats['statistics'], 'Ball Possession'),
-                          find_stat(team_stats['statistics'], 'Total passes'),
-                          find_stat(team_stats['statistics'], 'Fouls'),
-                          find_stat(team_stats['statistics'], 'Corner Kicks'),
-                          find_stat(team_stats['statistics'], 'expected_goals')))
-                break # Sukces, wychodzimy z pętli retries
-            
+
+def zapisz_statystyki(conn, match_id, match_date, odpowiedz, teraz=None):
+    """Podmienia statystyki meczu. Zwraca False, gdy API nie ma ich dla obu drużyn."""
+    wiersze = []
+    for druzyna in odpowiedz:
+        wartosci = [find_stat(druzyna["statistics"], s) for s in STATYSTYKI]
+        if any(v is not None for v in wartosci):
+            wiersze.append((match_id, druzyna["team"]["id"], *wartosci))
+
+    if len(wiersze) < 2:
+        teraz = teraz or datetime.now(timezone.utc)
+        if teraz - datetime.fromisoformat(match_date) > timedelta(days=DNI_NA_STATYSTYKI):
+            conn.execute("UPDATE matches SET stats_unavailable = 1 WHERE match_id = ?", (match_id,))
             conn.commit()
-
-        conn.close()
-        return True
-    
-    except Exception as e:
-        print(f"Wystąpił błąd podczas pobierania ligi {league_id}: {e}")
         return False
 
-if __name__ == "__main__":
-    if not os.path.exists(DB_NAME):
-        setup_database()
-    
-    # Lista lig do pobrania (ID Ligi, Sezon)
-# Pełna lista lig do pobrania, w tym odblokowane sezony 2025 i 2026!
-    leagues_to_fetch = [
-        (39, 2023), (39, 2024), (39, 2025), (39, 2026), # Premier League
-        (140, 2023), (140, 2024), (140, 2025), (140, 2026), # Hiszpańska La Liga 
-        (61, 2023), (61, 2024), (61, 2025), (61, 2026), # Francuska  
-        (135, 2023), (135, 2024), (135, 2025), (135, 2026), # Włoska 
-        (94, 2023), (94, 2024), (94, 2025), (94, 2026), # Portugalska
-        (78, 2023), (78, 2024), (78, 2025), (78, 2026), # Bundesliga
-        (106, 2023), (106, 2024), (106, 2025), (106, 2026), # Ekstraklasa
-        (2, 2023), (2, 2024), (2, 2025), (2, 2026), # Liga Mistrzów 
-        (3, 2023), (3, 2024), (3, 2025), (3, 2026), # Liga Europy 
-        (848, 2023), (848, 2024), (848, 2025), (848, 2026), # Liga Konferencji
-        
-        # --- REPREZENTACJE NARODOWE ---
-        (1, 2022),(1, 2026), # Mistrzostwa Świata (World Cup) - ID: 1
-        (4, 2020),(4, 2024), # Mistrzostwa Europy (Euro) - ID: 4
-        (5, 2023), (5, 2025), (5, 2026), # Liga Narodów UEFA (UEFA Nations League) - ID: 5
-        (10, 2023), (10, 2024), (10, 2025), (10, 2026), # Mecze Towarzyskie (Friendlies) - ID: 10
-        (32, 2025), (32, 2026), # Kwalifikacje do Mistrzostw Świata (Europa) - ID: 32
-        (96, 2023), (96, 2024), (96, 2025), (96, 2026), # Kwalifikacje do Euro - ID: 96
-        (38, 2023), (38, 2024), (38, 2025), (38, 2026), # Kwalifikacje U21 - ID: 38
-        (850, 2023), (850, 2024), (850, 2025), (850, 2026), # Kwalifikacje U21 - ID: 850
-    ]
+    conn.execute("DELETE FROM match_stats WHERE match_id = ?", (match_id,))
+    conn.executemany("""
+    INSERT INTO match_stats (match_id, team_id, shots_on_goal, shots_total, possession,
+                             passes, fouls, corners, expected_goals)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""", wiersze)
+    conn.commit()
+    return True
 
-    for league, season in leagues_to_fetch:
-        fetch_matches_by_league(league, season)
-        time.sleep(5) # Odpoczynek dla serwera pomiędzy ligami
-        
-    print("\nPROCES ZAKOŃCZONY.")
+
+def sezony_do_pobrania(conn, rok):
+    """Najnowsze sezony najpierw; dawno zakończone pomijamy, jeśli już są w bazie."""
+    w_bazie = set(conn.execute("SELECT DISTINCT league_id, season FROM matches"))
+    pary = [(liga, sezon) for liga, sezony in LIGI.items() for sezon in sezony
+            if sezon >= rok - 1 or (liga, sezon) not in w_bazie]
+    return sorted(pary, key=lambda p: -p[1])
+
+
+def aktualizuj_mecze(conn, klucz):
+    for liga, sezon in sezony_do_pobrania(conn, datetime.now(timezone.utc).year):
+        try:
+            mecze = zapytaj("fixtures", {"league": liga, "season": sezon}, klucz)
+        except StopApi:
+            raise
+        except BladApi as e:
+            print(f"Liga {liga}, sezon {sezon}: pominięto ({e})")
+            continue
+        nazwa = mecze[0]["league"]["name"] if mecze else "brak meczów"
+        print(f"Liga {liga} ({nazwa}), sezon {sezon}: zakończone mecze: "
+              f"{zapisz_mecze(conn, liga, sezon, mecze)}")
+
+
+def uzupelnij_statystyki(conn, klucz):
+    braki = conn.execute("""
+    SELECT match_id, match_date FROM matches m
+    WHERE stats_unavailable = 0
+      AND NOT EXISTS (SELECT 1 FROM match_stats s WHERE s.match_id = m.match_id)
+    ORDER BY match_date DESC""").fetchall()
+    print(f"\nMecze bez statystyk do sprawdzenia: {len(braki)}")
+    for i, (match_id, data) in enumerate(braki, 1):
+        try:
+            odpowiedz = zapytaj("fixtures/statistics", {"fixture": match_id}, klucz)
+        except StopApi:
+            raise
+        except BladApi as e:
+            print(f"[{i}/{len(braki)}] mecz {match_id}: pominięto ({e})")
+            continue
+        jest = zapisz_statystyki(conn, match_id, data, odpowiedz)
+        print(f"[{i}/{len(braki)}] mecz {match_id}: {'zapisano' if jest else 'brak statystyk w API'}")
+
+
+def main():
+    load_dotenv()
+    klucz = os.environ.get("FOOTBALL_API_KEY")
+    if not klucz:
+        raise SystemExit("BŁĄD: Brak klucza FOOTBALL_API_KEY w pliku .env")
+    conn = sqlite3.connect(DB_NAME)
+    try:
+        setup_database(conn)
+        aktualizuj_mecze(conn, klucz)
+        uzupelnij_statystyki(conn, klucz)
+    except StopApi as e:
+        raise SystemExit(f"\nPrzerwano: {e}\nDotychczasowe dane są zapisane. "
+                         "Uruchom skrypt ponownie, aby dokończyć.")
+    finally:
+        conn.close()
+    print("\nGotowe. Teraz uruchom: python analiza_model.py")
+
+
+if __name__ == "__main__":
+    main()
