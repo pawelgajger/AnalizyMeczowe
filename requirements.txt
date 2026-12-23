@@ -1,0 +1,12 @@
+# model_pilka.joblib zapisano tą wersją scikit-learn.
+# Po jej zmianie uruchom ponownie: python analiza_model.py
+scikit-learn==1.10.0
+joblib>=1.4
+numpy>=2.0
+pandas>=2.2
+requests>=2.32
+python-dotenv>=1.0
+streamlit>=1.40
+streamlit-searchbox>=0.1.20
+google-generativeai>=0.8
+pytest>=8
