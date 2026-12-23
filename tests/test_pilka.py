@@ -88,8 +88,9 @@ def test_uzupelnia_statystyki_zapisanych_meczow_i_konczy_na_limicie(conn, monkey
 
 
 class Odp:
-    def __init__(self, dane, kod=200):
+    def __init__(self, dane, kod=200, zostalo=""):
         self.dane, self.status_code = dane, kod
+        self.headers = {"x-ratelimit-requests-remaining": zostalo}
 
     def json(self):
         return self.dane
@@ -109,11 +110,64 @@ def test_bledy_api_ukryte_w_statusie_200(monkeypatch):
     assert not isinstance(e.value, pob.StopApi)
 
 
-def test_stare_sezony_pomijane(conn):
+def dzien(*a):
+    return datetime(*a, tzinfo=timezone.utc)
+
+
+def test_sezony_dochodza_same_i_nie_sa_pobierane_bez_potrzeby(conn):
     pob.zapisz_mecze(conn, 39, 2023, [mecz_api(1)])
-    pary = pob.sezony_do_pobrania(conn, 2026)
-    assert (39, 2023) not in pary and (39, 2024) in pary and (39, 2025) in pary
+    pary = pob.sezony_do_pobrania(conn, dzien(2026, 12, 23))
+    assert (39, 2023) not in pary and {(39, 2024), (39, 2025), (39, 2026)} <= set(pary)
     assert pary[0][1] == 2026
+    assert (39, 2027) not in pob.sezony_do_pobrania(conn, dzien(2027, 3, 1))
+    pozniej = pob.sezony_do_pobrania(conn, dzien(2028, 9, 1))
+    assert {(39, 2028), (106, 2027), (10, 2028)} <= set(pozniej)
+
+    def zapisz(sezon, kiedy):
+        conn.execute("INSERT OR REPLACE INTO fetched_seasons VALUES (39, ?, ?)", (sezon, kiedy.isoformat()))
+    zapisz(2025, dzien(2026, 12, 23))  # po końcu sezonu: komplet
+    zapisz(2026, dzien(2026, 12, 23))  # w trakcie: ważne kilka godzin
+    assert not {(39, 2025), (39, 2026)} & set(pob.sezony_do_pobrania(conn, dzien(2026, 12, 23, 3)))
+    nazajutrz = pob.sezony_do_pobrania(conn, dzien(2026, 12, 24))
+    assert (39, 2025) not in nazajutrz and (39, 2026) in nazajutrz
+
+
+def test_zostawia_rezerwe_limitu_na_mecze_dnia(monkeypatch):
+    monkeypatch.setattr(pob.time, "sleep", lambda s: None)
+    monkeypatch.setattr(pob, "_limit", {})
+    monkeypatch.setattr(pob.requests, "get", lambda *a, **k: Odp({"errors": [], "response": []}, zostalo="10"))
+    pob.zapytaj("x", {}, "k")
+    with pytest.raises(pob.StopApi, match="mecze dnia"):
+        pob.zapytaj("x", {}, "k")
+    assert pob.zapytaj("x", {}, "k", czekaj=False) == []  # aplikacja nadal może pytać
+
+
+def test_pliki_startowe_kopiowane_raz_i_nietkniete(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path("sports_data.db").write_text("start")
+    cechy.przygotuj_dane()
+    Path(cechy.DB_NAME).write_text("nowe")
+    cechy.przygotuj_dane()
+    assert (Path(cechy.DB_NAME).read_text(), Path("sports_data.db").read_text()) == ("nowe", "start")
+
+
+def test_trening_lagodzi_zbyt_pewny_model_i_ocenia_ligi():
+    import analiza_model as am
+    r = np.random.default_rng(1)
+    X = pd.DataFrame(r.normal(size=(3000, 3)), columns=list("abc"))
+    # Zależność słabnie z czasem, więc model uczony na przeszłości jest zbyt pewny.
+    sila = np.where(np.arange(3000) < 2400, 2.0, 0.7)
+    y = np.clip(np.round(1 + sila * X["a"] * 0.6 + r.normal(size=3000) * 0.7), 0, 2).astype(int).to_numpy()
+    zwykly, lagodny = am.nowy_model().fit(X, y).predict_proba(X), am.dopasuj(X, y).predict_proba(X)
+    assert lagodny.max(axis=1).mean() < zwykly.max(axis=1).mean()
+    assert (lagodny.argmax(axis=1) == zwykly.argmax(axis=1)).mean() > 0.9
+    np.testing.assert_allclose(lagodny.sum(axis=1), 1)
+
+    yy = np.array([2] * 60 + [0] * 60)
+    dobre = np.tile([.1, .1, .8], (60, 1))
+    ligi = np.array([39] * 60 + [106] * 60)
+    w = am.ocen_ligi(np.vstack([dobre, dobre]), yy, ligi, np.array([0, 1, 2] * 40), ligi)
+    assert w["39"]["log_loss"] < w["39"]["log_loss_bazy"] and w["106"]["log_loss"] > w["106"]["log_loss_bazy"]
 
 
 def test_cechy_nie_widza_przyszlosci_i_sa_takie_same_w_prognozie(conn, tmp_path):

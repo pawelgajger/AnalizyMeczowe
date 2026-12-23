@@ -20,5 +20,8 @@ Thumbs.db
 # Pliki z wynikami tenisa (pobierane osobno)
 dane_tenis/
 
+# Robocza baza i model (pliki w głównym folderze to tylko wersja startowa)
+/dane/
+
 # Prywatny dziennik prognoz
 dziennik.db*

@@ -4,15 +4,15 @@ A football match prediction and analysis tool combining a **logistic regression*
 
 ## Features
 
-- **Data Pipeline (`pobieranie_danych.py`, `szukaj_ligi.py`)** — fetches league & match statistics from API-Football (`v3.football.api-sports.io`) and stores them in a local SQLite database (`sports_data.db`).
-- **ML Training (`analiza_model.py`)** — tests the model on the newest 20% of matches (trained only on older ones), prints accuracy, log loss and calibration, then trains on all matches and saves `model_pilka.joblib`. The old file is kept if the new model does not beat the baseline.
+- **Data Pipeline (`pobieranie_danych.py`, `szukaj_ligi.py`)** — fetches league & match statistics from API-Football (`v3.football.api-sports.io`) and stores them in a local SQLite database (`dane/sports_data.db`).
+- **ML Training (`analiza_model.py`)** — tests the model on the newest 20% of matches (trained only on older ones), prints accuracy, log loss and calibration, softens overconfident predictions, then trains on all matches and saves `dane/model_pilka.joblib`. It also evaluates each league; the app warns about leagues where the model does not help. The old file is kept if the new model does not beat the baseline.
 - **Match Prediction (`przewidywanie.py`)** — computes match outcome probabilities and generates AI-assisted match analysis using Google Gemini.
 - **Web Dashboard (`app.py`)** — Streamlit app with single-match analysis, matches of the day, tennis and the prediction journal. It uses `backend.py` directly, so the API server is not needed.
 
 ## Tech Stack
 
 - **Python** — `streamlit`, `streamlit-searchbox`, `scikit-learn`, `pandas`, `numpy`, `joblib`, `requests`, `python-dotenv`, `google-genai`
-- **Database** — SQLite (`sports_data.db`)
+- **Database** — SQLite (`dane/sports_data.db`)
 - **APIs** — API-Football (RapidAPI) & Google Gemini
 
 ## Setup & Usage
@@ -28,20 +28,16 @@ A football match prediction and analysis tool combining a **logistic regression*
 
    Both ways use the same local `.env` file, which git ignores. The app accepts connections only from this computer (`.streamlit/config.toml`), because anyone who can open it could replace the keys. Optional: `GEMINI_MODEL` selects another Gemini model.
 
-3. **Update the data** (safe to run daily; if the API's daily limit runs out, run it again later to continue):
-   ```bash
-   python pobieranie_danych.py
-   ```
-
-4. **Retrain the model** on the new data:
-   ```bash
-   python analiza_model.py
-   ```
-
-5. **Run the Streamlit app:**
+3. **Run the Streamlit app:**
    ```bash
    streamlit run app.py
    ```
+
+4. **Update the data and the model** daily with the button on the ⚙️ Ustawienia page, or from the console:
+   ```bash
+   python aktualizacja.py
+   ```
+   If the API's daily limit runs out, the model is trained on what was downloaded and the next run continues. The last 10 requests of the day are kept for the matches of the day.
 
 Run the tests with `python -m pytest tests`.
 
@@ -81,6 +77,10 @@ python tenis.py prognoza ATP Clay "Player A." "Player B."
 
 `ocena` tests the model on the newest 20% of matches and compares it with rankings and bookmaker odds.
 
+## Data files
+
+The working database, model and evaluation live in `dane/`, which git ignores, so updating data never conflicts with `git pull`. The copies in the main folder are only the starting point: they are copied to `dane/` on first use and never changed.
+
 ## Limitations
 
 - A prediction needs at least 5 matches of each team in the database; otherwise the app refuses instead of guessing.
@@ -96,6 +96,7 @@ python tenis.py prognoza ATP Clay "Player A." "Player B."
 | `analiza_model.py` | Model evaluation & training |
 | `pobieranie_danych.py` | Fetches historical match data into SQLite |
 | `przewidywanie.py` | Prediction logic & Gemini commentary |
+| `aktualizacja.py` | Updates data and model, also in the background from the app |
 | `backend.py` | REST API |
 | `dziennik.py` | Prediction journal (SQLite) |
 | `ustawienia.py` | Local API keys |

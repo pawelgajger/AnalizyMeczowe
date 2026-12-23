@@ -43,8 +43,11 @@ def test_analiza_zapis_kursy_i_wynik(app):
     assert [m.value for m in app.metric] == ["50.0%", "30.0%", "20.0%"]
     assert "W dzienniku" in klik(app, "Zapisz").success[0].value  # analiza nie znika po zapisie
     strona(app, "📒 Dziennik")
+    assert "wszystkie kursy" in klik(app, "Zapisz kursy").error[0].value  # nic nie jest wpisane za użytkownika
+    for pole, kurs in zip(app.number_input, (2.1, 3.4, 3.2)):
+        pole.set_value(kurs)
     klik(app, "Zapisz kursy")
-    assert app.dataframe[0].value["Kursy"][0] == "2.00 / 3.00 / 2.00"
+    assert app.dataframe[0].value["Kursy"][0] == "2.10 / 3.40 / 3.20"
     with sqlite3.connect("dziennik.db") as c:  # upływ czasu
         c.execute("UPDATE prognozy SET start = ?", ((TERAZ - timedelta(hours=3)).isoformat(),))
     c.close()

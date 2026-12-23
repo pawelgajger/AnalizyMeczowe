@@ -6,7 +6,7 @@ Prognozy zapisujemy tylko przed rozpoczęciem meczu i nigdy ich nie zmieniamy,
 import math
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 DB_DZIENNIKA = "dziennik.db"
 WYNIKI = ("a", "remis", "b", "anulowany")
@@ -46,6 +46,18 @@ class Dziennik:
                                  (sport, str(zewn_id))).fetchone()
             if istnieje:
                 return dict(istnieje), False
+            # Ten sam mecz mógł trafić do dziennika inną drogą: ręcznie albo z terminarza API.
+            podobny = next((w for w in c.execute(
+                "SELECT * FROM prognozy WHERE sport = ? AND strona_a = ? AND strona_b = ?", (sport, strona_a, strona_b))
+                if abs(datetime.fromisoformat(w["start"]) - start) <= timedelta(hours=36)
+                and w["zewn_id"].startswith("reczny:") != str(zewn_id).startswith("reczny:")), None)
+            if podobny:
+                # Numer z API pozwoli rozliczyć mecz automatycznie. Prognoza zostaje pierwsza,
+                # o ile naprawdę powstała przed prawdziwą godziną rozpoczęcia.
+                if podobny["zewn_id"].startswith("reczny:") and datetime.fromisoformat(podobny["zapisano"]) < start:
+                    c.execute("UPDATE prognozy SET zewn_id = ?, start = ?, rozgrywki = ? WHERE id = ?",
+                              (str(zewn_id), start.isoformat(), rozgrywki, podobny["id"]))
+                return dict(c.execute("SELECT * FROM prognozy WHERE id = ?", (podobny["id"],)).fetchone()), False
             if start <= teraz:
                 raise ValueError("Mecz już się rozpoczął, więc prognozy nie można zapisać.")
             # OR IGNORE: ten sam mecz mogło w tej chwili zapisać inne żądanie

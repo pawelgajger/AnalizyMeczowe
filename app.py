@@ -7,6 +7,7 @@ from datetime import datetime, time, timedelta
 import streamlit as st
 from streamlit_searchbox import st_searchbox
 
+import aktualizacja
 import backend
 import gemini
 import ustawienia
@@ -101,7 +102,7 @@ def strona_mecz():
         else:
             try:
                 with st.spinner("Analizuję..."):
-                    w = backend.prognoza_pilka(dom[0], gosc[0], dom[1], gosc[1])
+                    w = backend.pilka_prognoza(dom[0], gosc[0], dom[1], gosc[1])
                     st.session_state["analiza"] = (dom, gosc, w, komentarz_ai(dom[1], gosc[1], w) if ustawienia.klucz("GEMINI_API_KEY") else None)
             except BLEDY as e:
                 st.warning(str(e))
@@ -231,11 +232,14 @@ def edycja_wpisu(wpisy):
     if przed:
         with st.form(f"kursy_{w['id']}"):
             kolumny = st.columns(3 if remis else 2)
-            ka = kolumny[0].number_input(f"Kurs: {w['strona_a']}", min_value=1.01, value=w["kurs_a"] or 2.0)
-            kx = kolumny[1].number_input("Kurs: remis", min_value=1.01, value=w["kurs_remis"] or 3.0) if remis else None
-            kb = kolumny[-1].number_input(f"Kurs: {w['strona_b']}", min_value=1.01, value=w["kurs_b"] or 2.0)
+            ka = kolumny[0].number_input(f"Kurs: {w['strona_a']}", min_value=1.01, value=w["kurs_a"], placeholder="np. 2.10")
+            kx = kolumny[1].number_input("Kurs: remis", min_value=1.01, value=w["kurs_remis"], placeholder="np. 3.40") if remis else None
+            kb = kolumny[-1].number_input(f"Kurs: {w['strona_b']}", min_value=1.01, value=w["kurs_b"], placeholder="np. 3.20")
             if st.form_submit_button("Zapisz kursy"):
-                wykonaj(lambda: backend.dziennik().ustaw_kursy(w["id"], ka, kb, kx))
+                if None in (ka, kb) or (remis and kx is None):
+                    st.error("Wpisz wszystkie kursy.")
+                else:
+                    wykonaj(lambda: backend.dziennik().ustaw_kursy(w["id"], ka, kb, kx))
     with st.form(f"wynik_{w['id']}"):
         opcje = {"anulowany": "Mecz odwołany"}
         if not przed:
@@ -328,6 +332,33 @@ def pole_klucza(nazwa, tytul, opis, sprawdz):
                 st.error(f"Klucz jest zapisany, ale sprawdzenie się nie udało. {e}")
 
 
+@st.fragment(run_every=3)
+def panel_aktualizacji():
+    st.markdown("#### Dane i model")
+    trwa, s = aktualizacja.trwa(), aktualizacja.stan()
+    # Po zakończeniu odświeżamy całą stronę, bo zmieniły się też nazwy drużyn.
+    if st.session_state.get("aktualizacja_trwala") and not trwa:
+        st.session_state["aktualizacja_trwala"] = False
+        st.rerun()
+    st.session_state["aktualizacja_trwala"] = trwa
+    if trwa:
+        st.info(f"Trwa: {s.get('etap', 'uruchamianie')}. Możesz normalnie korzystać z aplikacji.")
+        st.code(aktualizacja.koniec_dziennika() or "...", language=None)
+        if st.button("Zatrzymaj", help="Pobrane dane zostaną, resztę można dokończyć później."):
+            aktualizacja.zatrzymaj()
+        return
+    if s.get("koniec"):
+        st.write(f"Ostatnia aktualizacja: {czas(s['koniec'])}. {s['komunikat']}")
+    elif s:
+        st.warning("Poprzednia aktualizacja została przerwana. Pobrane dane są zapisane.")
+    klucz = ustawienia.klucz("FOOTBALL_API_KEY") is not None
+    if st.button("Aktualizuj dane i model", type="primary", disabled=not klucz,
+                 help=None if klucz else "Najpierw dodaj klucz API-Football."):
+        aktualizacja.uruchom()
+        st.session_state["aktualizacja_trwala"] = True
+        st.rerun(scope="fragment")
+
+
 def strona_ustawienia():
     st.caption("Klucze są zapisane tylko na tym komputerze, w pliku .env, którego git nie wysyła. "
                "Aplikacja nigdy nie pokazuje zapisanego klucza.")
@@ -338,6 +369,8 @@ def strona_ustawienia():
     with k2:
         pole_klucza("GEMINI_API_KEY", "🤖 Google Gemini", "Komentarze AI (opcjonalnie). "
                     "Klucz utworzysz na aistudio.google.com/apikey.", sprawdz_gemini)
+
+    panel_aktualizacji()
 
     st.markdown("#### Nazwy drużyn")
     try:

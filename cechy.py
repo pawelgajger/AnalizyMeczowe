@@ -3,15 +3,23 @@
 Trening (analiza_model.py) i prognozowanie (app.py, przewidywanie.py) korzystają
 z tego samego kodu, więc cechy zawsze liczone są identycznie.
 """
+import json
+import os
+import shutil
 import sqlite3
 from collections import defaultdict, deque
+from pathlib import Path
 
 import joblib
 import numpy as np
 import pandas as pd
 
-DB_NAME = "sports_data.db"
-MODEL_FILENAME = "model_pilka.joblib"
+# Pliki robocze zmieniają się przy każdej aktualizacji, więc git ich nie śledzi.
+# Pliki z repo są tylko punktem startowym i nigdy ich nie zmieniamy.
+FOLDER = "dane"
+DB_NAME = f"{FOLDER}/sports_data.db"
+MODEL_FILENAME = f"{FOLDER}/model_pilka.joblib"
+OCENA_FILENAME = f"{FOLDER}/ocena_modelu.json"
 
 N_MATCHES_FORM = 5
 ELO_START = 1500.0
@@ -29,6 +37,17 @@ FEATURES = ([f"home_avg_{n}" for n in FORMA] + [f"away_avg_{n}" for n in FORMA]
             + ["h2h_home_win_perc", "elo_diff"])
 
 
+def przygotuj_dane():
+    """Przy pierwszym użyciu kopiuje pliki startowe do folderu roboczego."""
+    for plik in map(Path, (DB_NAME, MODEL_FILENAME, OCENA_FILENAME)):
+        startowy = Path(plik.name)
+        plik.parent.mkdir(exist_ok=True)
+        if not plik.exists() and startowy.exists():
+            tymczasowy = plik.with_name(f"{plik.name}.{os.getpid()}.tmp")
+            shutil.copyfile(startowy, tymczasowy)
+            os.replace(tymczasowy, plik)  # nikt nie zobaczy pliku skopiowanego do połowy
+
+
 class ZaMaloDanych(ValueError):
     """Drużyna ma w bazie za mało meczów, żeby uczciwie policzyć prognozę."""
 
@@ -37,7 +56,7 @@ def wczytaj_mecze(db_name=DB_NAME):
     """Mecze w kolejności chronologicznej; brakujące statystyki jako NaN."""
     kolumny = ", ".join(f"{a}.{s} AS {p}_{s}" for a, p in (("h", "home"), ("a", "away")) for s in STATY)
     query = f"""
-    SELECT m.match_id, m.match_date, m.home_team_id, m.away_team_id,
+    SELECT m.match_id, m.league_id, m.match_date, m.home_team_id, m.away_team_id,
            m.home_goals, m.away_goals, {kolumny}
     FROM matches m
     LEFT JOIN match_stats h ON m.match_id = h.match_id AND m.home_team_id = h.team_id
@@ -123,9 +142,9 @@ class Historia:
 
 
 def zbuduj_zbior(df, **parametry_elo):
-    """Cechy (X), wyniki (y) i daty. Każdy mecz widzi tylko wcześniejsze mecze."""
+    """Cechy (X), wyniki (y) oraz data i liga. Każdy mecz widzi tylko wcześniejsze mecze."""
     historia = Historia(**parametry_elo)
-    X, y, daty = [], [], []
+    X, y, opis = [], [], []
     # Mecze o tej samej godzinie nie mogą znać nawzajem swoich wyników.
     for data, grupa in df.groupby("match_date", sort=True):
         mecze = list(grupa.itertuples(index=False))
@@ -134,14 +153,23 @@ def zbuduj_zbior(df, **parametry_elo):
             if cechy is not None:
                 X.append(cechy)
                 y.append(m.result)
-                daty.append(data)
+                opis.append((data, m.league_id))
         for m in mecze:
             historia.dodaj(m)
-    return pd.DataFrame(X, columns=FEATURES), np.array(y), pd.Series(daty)
+    return pd.DataFrame(X, columns=FEATURES), np.array(y), pd.DataFrame(opis, columns=["data", "liga"])
 
 
 def wczytaj_model(filename=MODEL_FILENAME):
     return joblib.load(filename)
+
+
+def slabe_ligi(filename=OCENA_FILENAME):
+    """Ligi, w których model wypadł w teście nie lepiej niż średnie szanse tej ligi."""
+    try:
+        ligi = json.loads(Path(filename).read_text(encoding="utf-8"))["ligi"]
+    except FileNotFoundError:
+        return {}
+    return {int(k): v for k, v in ligi.items() if v["log_loss"] >= v["log_loss_bazy"]}
 
 
 def prognozuj(model, historia, dom_id, gosc_id, dom, gosc, teraz=None):

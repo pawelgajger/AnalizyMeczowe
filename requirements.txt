@@ -2,6 +2,7 @@
 # Po jej zmianie uruchom ponownie: python analiza_model.py
 scikit-learn==1.10.0
 joblib>=1.4
+scipy>=1.13
 numpy>=2.0
 pandas>=2.2
 openpyxl>=3.1
