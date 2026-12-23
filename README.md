@@ -11,7 +11,7 @@ A football match prediction and analysis tool combining a **logistic regression*
 
 ## Tech Stack
 
-- **Python** — `streamlit`, `streamlit-searchbox`, `scikit-learn`, `pandas`, `numpy`, `joblib`, `requests`, `python-dotenv`, `google-generativeai`
+- **Python** — `streamlit`, `streamlit-searchbox`, `scikit-learn`, `pandas`, `numpy`, `joblib`, `requests`, `python-dotenv`, `google-genai`
 - **Database** — SQLite (`sports_data.db`)
 - **APIs** — API-Football (RapidAPI) & Google Gemini
 
@@ -22,14 +22,11 @@ A football match prediction and analysis tool combining a **logistic regression*
    pip install -r requirements.txt
    ```
 
-2. **Configure environment variables:**
-   Copy `.env.example` to `.env` and fill in your API keys:
-   ```bash
-   cp .env.example .env
-   ```
-   Required keys:
+2. **Add API keys** on the ⚙️ Ustawienia page of the app, or copy `.env.example` to `.env` and fill them in:
    - `FOOTBALL_API_KEY` — your API-Football key
-   - `GEMINI_API_KEY` — your Google Gemini API key
+   - `GEMINI_API_KEY` — your Google Gemini API key (optional)
+
+   Both ways use the same local `.env` file, which git ignores. The app accepts connections only from this computer (`.streamlit/config.toml`), because anyone who can open it could replace the keys. Optional: `GEMINI_MODEL` selects another Gemini model.
 
 3. **Update the data** (safe to run daily; if the API's daily limit runs out, run it again later to continue):
    ```bash
@@ -101,6 +98,9 @@ python tenis.py prognoza ATP Clay "Player A." "Player B."
 | `przewidywanie.py` | Prediction logic & Gemini commentary |
 | `backend.py` | REST API |
 | `dziennik.py` | Prediction journal (SQLite) |
+| `ustawienia.py` | Local API keys |
+| `wyszukiwarka.py` | Team search |
+| `gemini.py` | AI commentary |
 | `tenis.py` | Tennis Elo model, evaluation & predictions |
 | `szukaj_ligi.py` | Helper script to look up API-Football league IDs |
 | `.env.example` | Template for required environment variables |

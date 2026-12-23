@@ -1,0 +1,3 @@
+[server]
+# Aplikacja nie ma logowania i pozwala zmieniać klucze, więc dostęp tylko z tego komputera.
+address = "localhost"
