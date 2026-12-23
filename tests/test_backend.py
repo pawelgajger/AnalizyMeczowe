@@ -49,6 +49,7 @@ def klient(tmp_path, monkeypatch):
         f.cache_clear()
     backend._terminarz.clear()
     backend._szukane_w_api.clear()
+    backend._kursy.clear()
     return TestClient(backend.app)
 
 
@@ -56,11 +57,15 @@ def klient(tmp_path, monkeypatch):
 def api(monkeypatch):
     """Podstawione API-Football; zwraca listę zapytań i odpowiedzi do ustawienia."""
     monkeypatch.setenv("FOOTBALL_API_KEY", "k")
-    stan = {"zapytania": [], "odp": []}
+    stan = {"zapytania": [], "odp": [], "kursy": []}
 
-    def zapytaj(sciezka, params, klucz, czekaj=True):
+    def zapytaj(sciezka, params, klucz, czekaj=True, rezerwa=True, pelna=False):
         assert czekaj is False or sciezka == "teams"
         stan["zapytania"].append((sciezka, params))
+        if sciezka == "odds":
+            if isinstance(stan["kursy"], Exception):
+                raise stan["kursy"]
+            return {"response": stan["kursy"], "paging": {"current": 1, "total": stan.get("stron", 1)}}
         return stan["odp"]
     monkeypatch.setattr(pob, "zapytaj", zapytaj)
     return stan
@@ -99,9 +104,10 @@ def test_mecze_dnia_i_dziennik_od_zapisu_do_rozliczenia(klient, api, monkeypatch
     assert m[101]["prognoza"] is None  # trwający mecz: żadnej prognozy po fakcie
     assert m[102]["prognoza"] is None and "Za mało" in m[102]["uwagi"][0]
 
-    assert klient.post("/dziennik/pilka/dzien").json() == {"zapisane": 1, "pominiete": 2}
+    assert klient.post("/dziennik/pilka/dzien").json() == {
+        "zapisane": 1, "pominiete": 2, "z_kursami": 0, "blad_kursow": None}
     assert klient.post("/dziennik/pilka/dzien").json()["zapisane"] == 0
-    assert len(api["zapytania"]) == 1  # terminarz z pamięci podręcznej
+    assert [z[0] for z in api["zapytania"]] == ["fixtures", "odds"]  # reszta z pamięci podręcznej
     wpis = klient.get("/dziennik").json()[0]
     url = f"/dziennik/{wpis['id']}"
     assert klient.put(url + "/kursy", json={"a": 2, "b": 4}).status_code == 422
@@ -179,3 +185,67 @@ def test_ostrzezenie_o_slabej_lidze(klient):
         '{"ligi": {"39": {"mecze": 90, "trafnosc": 0.34, "log_loss": 1.2, "log_loss_bazy": 1.1}}}')
     r = klient.get("/pilka/prognoza", params={"dom_id": 1, "gosc_id": 2}).json()
     assert "34% w 90 meczach" in r["ostrzezenia"][0]
+
+
+def kursy_api(i, *bukmacherzy):
+    return {"fixture": {"id": i}, "bookmakers": [{"bets": [{"id": 1, "values": [
+        {"value": n, "odd": o} for n, o in zip(("Home", "Draw", "Away"), b)]}]} for b in bukmacherzy]}
+
+
+def test_kursy_srodkowe_i_tylko_pelne_komplety():
+    from kursy import bez_marzy, odczytaj
+    _, k = odczytaj(kursy_api(1, ("2.00", "3.40", "4.00"), ("2.10", "3.30", "3.80"), ("9.00", "3.50", "3.90"), ("1.01", "3")))
+    assert k == {"dom": 2.1, "remis": 3.4, "gosc": 3.9, "bukmacherzy": 3}
+    assert odczytaj({"fixture": {"id": 2}, "bookmakers": []}) == (2, None)
+    p = bez_marzy({"dom": 1.9, "gosc": 1.9})
+    assert p == {"dom": 0.5, "gosc": 0.5}
+
+
+def test_kursy_w_meczach_dnia_i_dzienniku(klient, api):
+    api["odp"] = [mecz(100, TERAZ + timedelta(minutes=30))]
+    api["kursy"] = [kursy_api(100, ("4.00", "4.00", "2.00"))]
+    assert klient.get("/pilka/mecze").json()[0]["rynek"] is None
+    assert [z[0] for z in api["zapytania"]] == ["fixtures"]  # samo oglądanie nie kosztuje kursów
+    assert klient.post("/dziennik/pilka/dzien").json()["z_kursami"] == 1
+    m = klient.get("/pilka/mecze").json()[0]
+    assert m["rynek"] == {"dom": 0.25, "remis": 0.25, "gosc": 0.5} and m["roznica"]["dom"] == pytest.approx(0.25)
+
+    backend._kursy.clear()  # po godzinie: świeższe kursy zastępują starsze
+    api["kursy"] = [kursy_api(100, ("3.00", "4.00", "2.20"))]
+    klient.post("/pilka/kursy")
+    wpis = klient.get("/dziennik").json()[0]
+    assert (wpis["kurs_a"], wpis["kurs_remis"], wpis["kurs_b"]) == (3, 4, 2.2)
+
+    klient.put(f"/dziennik/{wpis['id']}/kursy", json={"a": 5, "b": 1.5, "remis": 4})
+    backend._kursy.clear()
+    klient.post("/pilka/kursy")
+    assert klient.get("/dziennik").json()[0]["kurs_a"] == 5  # ręczne zostają
+
+
+def test_blad_kursow_nie_traci_prognoz(klient, api):
+    api["odp"] = [mecz(100, TERAZ + timedelta(minutes=30))]
+    api["kursy"] = pob.StopApi("limit")
+    r = klient.post("/dziennik/pilka/dzien").json()
+    assert (r["zapisane"], r["blad_kursow"]) == (1, "limit")
+
+
+def test_kolejne_strony_kursow(klient, api):
+    api["odp"], api["stron"] = [mecz(100, TERAZ + timedelta(minutes=30))], 9
+    klient.post("/pilka/kursy")
+    assert [z[1].get("page") for z in api["zapytania"] if z[0] == "odds"] == [None, 2, 3]
+
+
+def test_przebieg_podzial_na_ligi_i_stary_dziennik(tmp_path):
+    plik = tmp_path / "d.db"
+    d = Dziennik(plik)
+    with sqlite3.connect(plik) as c:
+        c.execute("ALTER TABLE prognozy DROP COLUMN kursy_zrodlo")  # dziennik sprzed tej zmiany
+    c.close()
+    d = Dziennik(plik)
+    dawno = TERAZ - timedelta(days=60)
+    for i in range(12):
+        w, _ = d.zapisz("pilka", i, dawno + timedelta(days=i), f"A{i}", f"B{i}", .5, .3, .2, "X" if i < 8 else "Y", teraz=dawno - timedelta(days=1))
+        d.ustaw_wynik(w["id"], "a" if i % 2 else "b")
+    p = d.przebieg("pilka")
+    assert [x["mecze"] for x in p] == [10, 11, 12] and p[-1]["trafnosc"] == p[-1]["oczekiwana_trafnosc"] == 0.5
+    assert [(r["rozgrywki"], r["mecze"], r["z_kursami"]) for r in d.wedlug_rozgrywek("pilka")] == [("X", 8, 0), ("Y", 4, 0)]

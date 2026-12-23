@@ -1,7 +1,8 @@
 """Aktualizacja danych i modelu jednym poleceniem: python aktualizacja.py
 
 Aplikacja uruchamia ten skrypt w tle. Limit API przerywa pobieranie, ale model
-i tak uczy się na tym, co udało się pobrać.
+i tak uczy się na tym, co udało się pobrać. Na koniec rozlicza dziennik i zapisuje
+prognozy z kursami na dziś i jutro.
 """
 import json
 import os
@@ -10,7 +11,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from cechy import FOLDER
@@ -91,6 +92,25 @@ def zatrzymaj():
     STOP.touch()
 
 
+def obsluz_dziennik():
+    """Rozlicza zakończone mecze i zapisuje prognozy z kursami na dziś i jutro."""
+    import backend
+    from pobieranie_danych import BladApi
+
+    backend.czekaj_na_limit = True
+    try:
+        print(f"Rozliczone mecze: {backend.rozlicz()['rozliczone']}")
+        for dzien in (backend.dzisiaj(), backend.dzisiaj() + timedelta(days=1)):
+            w = backend.zapisz_dzien(dzien)
+            print(f"{dzien:%d.%m}: nowe prognozy {w['zapisane']}, z kursami {w['z_kursami']}")
+            if w["blad_kursow"]:
+                raise SystemExit(f"Kursy: {w['blad_kursow']}")
+    except (BladApi, backend.BrakKonfiguracji) as e:
+        raise SystemExit(str(e))
+    finally:
+        backend.czekaj_na_limit = False
+
+
 def main():
     import analiza_model
     import pobieranie_danych
@@ -103,7 +123,8 @@ def main():
         STOP.unlink(missing_ok=True)
         komunikaty = []
         for etap, zadanie in (("pobieranie danych", lambda: pobieranie_danych.main(przed_zapytaniem=czy_stop)),
-                              ("uczenie modelu", analiza_model.main)):
+                              ("uczenie modelu", analiza_model.main),
+                              ("dziennik", obsluz_dziennik)):
             _zapisz_stan(etap=etap)
             print(f"\n=== {etap} ===")
             try:

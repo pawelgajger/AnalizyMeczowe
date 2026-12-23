@@ -17,9 +17,10 @@ def test_limit_api_nie_blokuje_uczenia_a_blokada_znika(klient, monkeypatch):
         raise SystemExit("\nPrzerwano: limit\nDane zapisane.")
     monkeypatch.setattr(pobieranie_danych, "main", pobieranie)
     monkeypatch.setattr(analiza_model, "main", lambda: kroki.append("model"))
+    monkeypatch.setattr(aktualizacja, "obsluz_dziennik", lambda: kroki.append("dziennik"))
     aktualizacja.main()
-    assert kroki == ["model"] and not aktualizacja.trwa()
-    assert aktualizacja.stan()["komunikat"] == "Pobieranie danych: Przerwano: limit Dane zapisane. Uczenie modelu: gotowe."
+    assert kroki == ["model", "dziennik"] and not aktualizacja.trwa()
+    assert aktualizacja.stan()["komunikat"] == "Pobieranie danych: Przerwano: limit Dane zapisane. Uczenie modelu: gotowe. Dziennik: gotowe."
 
 
 def test_zatrzymanie_konczy_przed_nastepnym_zapytaniem(klient, monkeypatch):
@@ -63,3 +64,12 @@ def test_przycisk_w_aplikacji(app, monkeypatch):
     monkeypatch.setattr(aktualizacja, "uruchom", lambda: start.append(1))
     klik(app, "Aktualizuj dane i model")
     assert start == [1]
+
+
+def test_dziennik_w_tle_rozlicza_i_zapisuje_dzis_i_jutro(klient, monkeypatch):
+    import backend
+    wywolania = []
+    monkeypatch.setattr(backend, "rozlicz", lambda: wywolania.append(backend.czekaj_na_limit) or {"rozliczone": 0})
+    monkeypatch.setattr(backend, "zapisz_dzien", lambda d: wywolania.append(d) or {"zapisane": 1, "z_kursami": 1, "blad_kursow": None})
+    aktualizacja.obsluz_dziennik()
+    assert wywolania[0] is True and (wywolania[2] - wywolania[1]).days == 1 and backend.czekaj_na_limit is False

@@ -48,8 +48,8 @@ LIGI = LIGI_KLUBOWE.keys() | REPREZENTACJE.keys()
 MIESIAC_NOWEGO_SEZONU = 7
 # Ponowne uruchomienie tego samego dnia nie pyta znów o te same terminarze.
 GODZINY_WAZNOSCI = 6
-# Tyle zapytań dziennie zostawiamy na „Mecze dnia” i rozliczanie dziennika.
-REZERWA_ZAPYTAN = 10
+# Tyle zapytań dziennie zostawiamy na mecze dnia, kursy i rozliczanie dziennika.
+REZERWA_ZAPYTAN = 20
 _limit = {}
 _przed_zapytaniem = None  # ustawia aktualizacja.py, żeby można było przerwać pobieranie
 
@@ -65,14 +65,16 @@ class StopApi(BladApi):
     """Dalsze zapytania nie mają sensu: limit dzienny albo zły klucz."""
 
 
-def zapytaj(sciezka, params, klucz, czekaj=True):
+def zapytaj(sciezka, params, klucz, czekaj=True, rezerwa=True, pelna=False):
     """Zwraca listę wyników. API zgłasza błędy także w odpowiedziach ze statusem 200.
 
     czekaj=False: jedna próba bez przerw, dla aplikacji, w której ktoś czeka na odpowiedź.
+    rezerwa=False: wolno zużyć zapytania odłożone na mecze dnia.
+    pelna=True: cała odpowiedź, razem z liczbą stron.
     """
     if czekaj and _przed_zapytaniem:
         _przed_zapytaniem()
-    if czekaj and _limit and time.monotonic() - _limit["kiedy"] < 600 and _limit["zostalo"] <= REZERWA_ZAPYTAN:
+    if czekaj and rezerwa and _limit and time.monotonic() - _limit["kiedy"] < 600 and _limit["zostalo"] <= REZERWA_ZAPYTAN:
         raise StopApi(f"Dzienny limit prawie wyczerpany. Ostatnie {_limit['zostalo']} zapytań zostaje na mecze dnia.")
     for _ in range(PROBY if czekaj else 1):
         if czekaj:
@@ -106,7 +108,7 @@ def zapytaj(sciezka, params, klucz, czekaj=True):
         dane = r.json()
         bledy = dane.get("errors")
         if not bledy:
-            return dane.get("response", [])
+            return dane if pelna else dane.get("response", [])
         if isinstance(bledy, dict):
             if "rateLimit" in bledy and czekaj:
                 print("Limit zapytań na minutę, czekam 60 sekund...")
