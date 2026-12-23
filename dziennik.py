@@ -8,6 +8,8 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
+from kursy import bez_marzy
+
 DB_DZIENNIKA = "dziennik.db"
 WYNIKI = ("a", "remis", "b", "anulowany")
 
@@ -24,8 +26,11 @@ class Dziennik:
                 p_a REAL NOT NULL, p_remis REAL, p_b REAL NOT NULL,
                 kurs_a REAL, kurs_remis REAL, kurs_b REAL,
                 wynik TEXT, zapisano TEXT NOT NULL,
+                kursy_zrodlo TEXT,
                 UNIQUE (sport, zewn_id)
             )""")
+            if "kursy_zrodlo" not in {w["name"] for w in c.execute("PRAGMA table_info(prognozy)")}:
+                c.execute("ALTER TABLE prognozy ADD COLUMN kursy_zrodlo TEXT")
 
     @contextmanager
     def _baza(self):
@@ -101,15 +106,18 @@ class Dziennik:
             c.execute("UPDATE prognozy SET wynik = ? WHERE id = ?", (wynik, wpis_id))
         return self.pobierz(wpis_id)
 
-    def ustaw_kursy(self, wpis_id, a, b, remis=None, teraz=None):
+    def ustaw_kursy(self, wpis_id, a, b, remis=None, teraz=None, zrodlo="reczne"):
+        """Ostatni zapis przed meczem wygrywa, ale automat nie zmienia kursów wpisanych ręcznie."""
         w = self.pobierz(wpis_id)
         if (remis is None) != (w["p_remis"] is None):
             raise ValueError("Kurs na remis podaj w piłce, a w tenisie go pomiń.")
         if datetime.fromisoformat(w["start"]) <= (teraz or datetime.now(timezone.utc)):
             raise ValueError("Kursy można wpisać tylko przed rozpoczęciem meczu.")
+        if zrodlo != "reczne" and w["kurs_a"] and w["kursy_zrodlo"] != zrodlo:
+            return w
         with self._baza() as c:
-            c.execute("UPDATE prognozy SET kurs_a = ?, kurs_remis = ?, kurs_b = ? WHERE id = ?",
-                      (a, remis, b, wpis_id))
+            c.execute("UPDATE prognozy SET kurs_a = ?, kurs_remis = ?, kurs_b = ?, kursy_zrodlo = ? WHERE id = ?",
+                      (a, remis, b, zrodlo, wpis_id))
         return self.pobierz(wpis_id)
 
     def podsumowanie(self, sport):
@@ -130,14 +138,44 @@ class Dziennik:
         }
 
 
+    def _rozliczone(self, sport):
+        with self._baza() as c:
+            return [dict(w) for w in c.execute(
+                "SELECT * FROM prognozy WHERE sport = ? AND wynik IN ('a', 'remis', 'b') ORDER BY start, id", (sport,))]
+
+    def przebieg(self, sport, od_meczu=10):
+        """Trafność rzeczywista i zapowiadana narastająco, na koniec każdego dnia z meczem."""
+        wpisy, dni = self._rozliczone(sport), {}
+        trafione = zapowiadane = 0
+        for n, w in enumerate(wpisy, 1):
+            p = _szanse_modelu(w)
+            trafione += max(p, key=p.get) == w["wynik"]
+            zapowiadane += max(p.values())
+            if n >= od_meczu:  # wcześniej linia skacze od 0 do 100%
+                dni[w["start"][:10]] = {"dzien": w["start"][:10], "mecze": n, "trafnosc": trafione / n,
+                                        "oczekiwana_trafnosc": zapowiadane / n}
+        return list(dni.values())
+
+    def wedlug_rozgrywek(self, sport):
+        grupy = {}
+        for w in self._rozliczone(sport):
+            grupy.setdefault(w["rozgrywki"] or "bez nazwy", []).append(w)
+        wynik = []
+        for nazwa, wpisy in grupy.items():
+            z_kursami = [w for w in wpisy if w["kurs_a"]]
+            wynik.append({"rozgrywki": nazwa, **_miary(wpisy, _szanse_modelu),
+                          "z_kursami": len(z_kursami),
+                          "model_na_kursach": _miary(z_kursami, _szanse_modelu),
+                          "bukmacherzy": _miary(z_kursami, _szanse_z_kursow)})
+        return sorted(wynik, key=lambda w: -w["mecze"])
+
+
 def _szanse_modelu(w):
     return {k: w[f"p_{k}"] for k in ("a", "remis", "b") if w[f"p_{k}"] is not None}
 
 
 def _szanse_z_kursow(w):
-    odwrotne = {k: 1 / w[f"kurs_{k}"] for k in ("a", "remis", "b") if w[f"kurs_{k}"]}
-    suma = sum(odwrotne.values())  # ponad 1 o marżę bukmachera
-    return {k: v / suma for k, v in odwrotne.items()}
+    return bez_marzy({k: w[f"kurs_{k}"] for k in ("a", "remis", "b") if w[f"kurs_{k}"]})
 
 
 def _miary(wpisy, szanse):

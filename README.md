@@ -37,7 +37,7 @@ A football match prediction and analysis tool combining a **logistic regression*
    ```bash
    python aktualizacja.py
    ```
-   If the API's daily limit runs out, the model is trained on what was downloaded and the next run continues. The last 10 requests of the day are kept for the matches of the day.
+   If the API's daily limit runs out, the model is trained on what was downloaded and the next run continues. The last 20 requests of the day are kept for the matches of the day, odds and results. The same run also settles the journal and saves predictions with odds for today and tomorrow.
 
 Run the tests with `python -m pytest tests`.
 
@@ -56,11 +56,13 @@ Open http://127.0.0.1:8000/docs to see and try every endpoint. There is no login
 | `GET /pilka/druzyny` | only for teams not in the database | Team search |
 | `GET /pilka/mecze` | yes | Matches of the day with predictions |
 | `GET /tenis/gracze`, `GET /tenis/prognoza` | no, but needs `dane_tenis/` | Tennis players and predictions |
-| `POST /dziennik/pilka/dzien` | yes | Save predictions for the day's matches |
+| `POST /pilka/kursy` | yes | Fetch the day's odds (about one request per league) |
+| `POST /dziennik/pilka/dzien` | yes | Save predictions and odds for the day's matches |
 | `POST /dziennik/pilka/rozlicz` | yes | Fetch results of saved matches |
 | `POST /dziennik/pilka`, `POST /dziennik/tenis` | no | Save one prediction manually |
 | `PUT /dziennik/{id}/wynik`, `PUT /dziennik/{id}/kursy` | no | Enter a result or pre-match odds |
 | `GET /dziennik`, `GET /dziennik/podsumowanie` | no | Saved predictions and real accuracy |
+| `GET /dziennik/szczegoly` | no | Accuracy over time and by competition |
 
 Predictions can be saved only before kick-off and never change. The journal lives in `dziennik.db`, which git ignores.
 Football results in the journal are after 90 minutes. Optional `.env` setting: `STREFA_CZASOWA` (default `Europe/Warsaw`).
@@ -98,6 +100,7 @@ The working database, model and evaluation live in `dane/`, which git ignores, s
 | `przewidywanie.py` | Prediction logic & Gemini commentary |
 | `aktualizacja.py` | Updates data and model, also in the background from the app |
 | `backend.py` | REST API |
+| `kursy.py` | Market odds without the bookmaker's margin |
 | `dziennik.py` | Prediction journal (SQLite) |
 | `ustawienia.py` | Local API keys |
 | `wyszukiwarka.py` | Team search |

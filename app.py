@@ -4,6 +4,8 @@ Korzysta bezpośrednio z funkcji backend.py, więc serwera API nie trzeba urucha
 """
 from datetime import datetime, time, timedelta
 
+import altair as alt
+import pandas as pd
 import streamlit as st
 from streamlit_searchbox import st_searchbox
 
@@ -133,20 +135,41 @@ def strona_mecz():
 
 # --- Mecze dnia ---
 
+DUZA_ROZNICA = 0.10
+
+
+def opis_roznicy(r):
+    if not r:
+        return ""
+    k = max(r, key=lambda k: abs(r[k]))
+    znak = {"dom": "1", "remis": "X", "gosc": "2"}[k]
+    return f"{'⚠️ ' if abs(r[k]) >= DUZA_ROZNICA else ''}{znak}: model {r[k] * 100:+.0f} pp"
+
+
 def strona_mecze_dnia():
-    k1, k2, k3 = st.columns([2, 1, 1], vertical_alignment="bottom")
+    k1, k2, k3, k4 = st.columns([2, 1, 1, 1], vertical_alignment="bottom")
     dzien = k1.date_input("Dzień", value=backend.dzisiaj(), format="DD.MM.YYYY")
     pokaz = k2.button("Pokaż mecze", width="stretch")
-    zapisz = k3.button("Zapisz prognozy dnia", width="stretch")
+    kursy = k3.button("Pobierz kursy", width="stretch", help="Około jednego zapytania na każdą ligę grającą tego dnia.")
+    zapisz = k4.button("Zapisz prognozy dnia", width="stretch", help="Zapisuje prognozy razem z kursami.")
     # API pytamy tylko po kliknięciu, żeby nie zużywać dziennego limitu.
-    if pokaz or zapisz:
+    if pokaz or kursy or zapisz:
         st.session_state.pop("mecze_dnia", None)
         try:
             with st.spinner("Pobieram terminarz..."):
                 if zapisz:
                     z = backend.zapisz_dzien(dzien)
                     st.success(f"Zapisane w dzienniku: {z['zapisane']}, pominięte: {z['pominiete']} "
-                               "(mecz już trwa albo brakuje danych).")
+                               f"(mecz już trwa albo brakuje danych). Mecze z kursami: {z['z_kursami']}.")
+                    if z["blad_kursow"]:
+                        st.warning(f"Nie udało się pobrać wszystkich kursów: {z['blad_kursow']}")
+                elif kursy:
+                    try:
+                        k = backend.odswiez_kursy(dzien)
+                        if not k["mecze_z_kursami"]:
+                            st.info("API nie ma jeszcze kursów na te mecze.")
+                    except BladApi as e:
+                        st.warning(f"Nie udało się pobrać wszystkich kursów: {e}")
                 st.session_state["mecze_dnia"] = (dzien, backend.mecze_dnia(dzien))
         except BLEDY as e:
             st.error(str(e))
@@ -159,16 +182,22 @@ def strona_mecze_dnia():
     if not mecze:
         st.info("Brak meczów z obserwowanych lig w tym dniu.")
         return
-    wiersze = []
+    wiersze, sa_kursy = [], any(m["rynek"] for m in mecze)
     for m in mecze:
         p = m["prognoza"] or {"dom": None, "remis": None, "gosc": None}
         wiersze.append({
             "Start": czas(m["start"]), "Rozgrywki": m["rozgrywki"], "Mecz": f"{m['dom']} – {m['gosc']}",
             "1": procent(p["dom"]), "X": procent(p["remis"]), "2": procent(p["gosc"]),
+            **({"Rynek 1 / X / 2": " / ".join(procent(m["rynek"][k]) for k in ("dom", "remis", "gosc")) if m["rynek"] else "",
+                "Największa różnica": opis_roznicy(m["roznica"])} if sa_kursy else {}),
             "Wynik": "" if m["gole_dom"] is None else f"{m['gole_dom']}:{m['gole_gosc']} ({m['status']})",
             "Dziennik": "✅" if m["w_dzienniku"] else "", "Uwagi": " ".join(m["uwagi"])})
     st.dataframe(wiersze, hide_index=True, width="stretch")
     st.caption("Po rozpoczęciu meczu widać tylko prognozę zapisaną wcześniej w dzienniku.")
+    if sa_kursy:
+        st.caption(f"Rynek to szanse wynikające ze środkowych kursów wielu bukmacherów, bez marży. ⚠️ oznacza różnicę "
+                   f"co najmniej {DUZA_ROZNICA * 100:.0f} punktów procentowych. Zwykle znaczy to, że rynek wie coś, "
+                   "czego nie wie model (kontuzje, składy), a nie że trafiła się okazja.")
 
 
 # --- Tenis ---
@@ -218,6 +247,53 @@ def pokaz_podsumowanie(p):
         model, rynek = por["model"], por["bukmacherzy"]
         st.caption(f"Mecze z kursami: {model['mecze']}. Log loss (mniej = lepiej): "
                    f"model {model['log_loss']:.3f}, bukmacherzy {rynek['log_loss']:.3f}.")
+
+
+def wykres_skutecznosci(przebieg):
+    ciemny = st.context.theme.type == "dark"
+    kolory = ["#338ced", "#e76624"] if ciemny else ["#257de0", "#f47230"]
+    serie = {"trafnosc": "Rzeczywista", "oczekiwana_trafnosc": "Zapowiadana"}
+    szeroka = pd.DataFrame(przebieg)
+    szeroka["dzien"] = pd.to_datetime(szeroka["dzien"])
+    dluga = szeroka.melt(["dzien", "mecze"], list(serie), "seria", "wartosc").replace({"seria": serie})
+    x = alt.X("dzien:T", title=None, axis=alt.Axis(format="%d.%m", grid=False, tickCount=8))
+    najblizszy = alt.selection_point(nearest=True, on="pointerover", fields=["dzien"], empty=False, clear="pointerout")
+    linie = alt.Chart(dluga).mark_line(strokeWidth=2).encode(
+        x=x, y=alt.Y("wartosc:Q", title=None, axis=alt.Axis(format=".0%", tickCount=5), scale=alt.Scale(zero=False, padding=12)),
+        color=alt.Color("seria:N", title=None, scale=alt.Scale(domain=list(serie.values()), range=kolory),
+                        legend=alt.Legend(orient="top", symbolType="stroke")),
+        strokeDash=alt.StrokeDash("seria:N", title=None, legend=None,
+                                  scale=alt.Scale(domain=list(serie.values()), range=[[1, 0], [5, 4]])))
+    punkty = linie.mark_point(size=70, filled=True).encode(
+        opacity=alt.condition(najblizszy, alt.value(1), alt.value(0)), strokeDash=alt.value([1, 0]))
+    celownik = alt.Chart(szeroka).mark_rule(strokeWidth=1, color="#9c9c9c").encode(
+        x=x, opacity=alt.condition(najblizszy, alt.value(1), alt.value(0)),
+        tooltip=[alt.Tooltip("dzien:T", title="Dzień", format="%d.%m.%Y"), alt.Tooltip("trafnosc:Q", title="Rzeczywista", format=".1%"),
+                 alt.Tooltip("oczekiwana_trafnosc:Q", title="Zapowiadana", format=".1%"),
+                 alt.Tooltip("mecze:Q", title="Mecze łącznie")]).add_params(najblizszy)
+    st.altair_chart(alt.layer(linie, punkty, celownik).properties(height=260), width="stretch")
+
+
+def szczegoly_skutecznosci(d, sport):
+    rozgrywki = d.wedlug_rozgrywek(sport)
+    if not rozgrywki:
+        return
+    przebieg = d.przebieg(sport)
+    st.markdown("#### Trafność narastająco")
+    if len(przebieg) >= 2:
+        wykres_skutecznosci(przebieg)
+        st.caption("Linie powinny się zbliżać. Jeśli zapowiadana jest stale wyżej, model jest zbyt pewny siebie.")
+    else:
+        st.info("Wykres pojawi się po rozliczeniu co najmniej 10 meczów z różnych dni.")
+    st.markdown("#### Według rozgrywek")
+    st.dataframe([{
+        "Rozgrywki": r["rozgrywki"], "Mecze": r["mecze"], "Trafność": procent(r["trafnosc"]),
+        "Zapowiadana": procent(r["oczekiwana_trafnosc"]), "Z kursami": r["z_kursami"],
+        "Log loss: model": f"{r['model_na_kursach']['log_loss']:.3f}" if r["z_kursami"] else "–",
+        "Log loss: rynek": f"{r['bukmacherzy']['log_loss']:.3f}" if r["z_kursami"] else "–",
+    } for r in rozgrywki], hide_index=True, width="stretch")
+    if sum(r["mecze"] for r in rozgrywki) < 200:
+        st.caption("Przy mniej niż około 200 meczach wyniki w dużej mierze zależą od przypadku.")
 
 
 def edycja_wpisu(wpisy):
@@ -274,6 +350,12 @@ def strona_dziennik():
     for kolumna, sport in zip(st.columns(2), ("pilka", "tenis")):
         with kolumna:
             pokaz_podsumowanie(d.podsumowanie(sport))
+    sporty = [s for s in ("pilka", "tenis") if any(w["sport"] == s and w["wynik"] in ("a", "remis", "b") for w in wpisy)]
+    if sporty:
+        sport = sporty[0] if len(sporty) == 1 else st.radio(
+            "Szczegóły", sporty, format_func={"pilka": "⚽ Piłka", "tenis": "🎾 Tenis"}.get, horizontal=True)
+        szczegoly_skutecznosci(d, sport)
+    st.markdown("#### Wszystkie prognozy")
     nazwy = {None: "czeka", "remis": "remis", "anulowany": "odwołany"}
     st.dataframe([{
         "Start": czas(w["start"]), "Sport": "⚽" if w["sport"] == "pilka" else "🎾", "Rozgrywki": w["rozgrywki"] or "",
@@ -341,6 +423,9 @@ def panel_aktualizacji():
         st.session_state["aktualizacja_trwala"] = False
         st.rerun()
     st.session_state["aktualizacja_trwala"] = trwa
+    if not trwa and not s:
+        st.write("Pobiera wyniki, uczy model, rozlicza dziennik i zapisuje prognozy z kursami na dziś i jutro. "
+                 "Wystarczy raz dziennie.")
     if trwa:
         st.info(f"Trwa: {s.get('etap', 'uruchamianie')}. Możesz normalnie korzystać z aplikacji.")
         st.code(aktualizacja.koniec_dziennika() or "...", language=None)

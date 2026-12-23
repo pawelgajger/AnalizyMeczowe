@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, BaseModel, Field
 
 import cechy
+import kursy as rynek
 import pobieranie_danych as api_pilka
 import tenis
 import wyszukiwarka
@@ -25,6 +26,8 @@ from dziennik import Dziennik
 from ustawienia import klucz as klucz_api
 
 STREFA = ZoneInfo(os.environ.get("STREFA_CZASOWA", "Europe/Warsaw"))
+CACHE_KURSOW_S = 3600
+MAKS_STRON_KURSOW = 3
 CACHE_S = 600  # terminarz trzymamy 10 minut, żeby oszczędzać limit zapytań
 NIEROZPOCZETE = {"NS", "TBD"}
 ANULOWANE = {"CANC", "ABD", "AWD", "WO"}
@@ -33,6 +36,9 @@ app = FastAPI(title="Analizy meczowe", description="Prognozy piłki nożnej i te
 _blokada = threading.Lock()
 _terminarz = {}
 _szukane_w_api = {}
+_kursy = {}  # (dzień, liga): (czas pobrania, {id meczu: kursy})
+# aktualizacja.py działa w tle, więc może poczekać na limit minutowy
+czekaj_na_limit = False
 
 
 class BrakKonfiguracji(Exception):
@@ -92,12 +98,12 @@ def dziennik():
     return Dziennik()
 
 
-def zapytaj_pilka(sciezka, params):
+def zapytaj_pilka(sciezka, params, **opcje):
     klucz = klucz_api("FOOTBALL_API_KEY")
     if not klucz:
         raise BrakKonfiguracji("Brak klucza API-Football. Dodaj go w Ustawieniach aplikacji "
                                "albo w pliku .env jako FOOTBALL_API_KEY.")
-    return api_pilka.zapytaj(sciezka, params, klucz, czekaj=False)
+    return api_pilka.zapytaj(sciezka, params, klucz, czekaj=czekaj_na_limit, rezerwa=False, **opcje)
 
 
 def terminarz(dzien):
@@ -110,6 +116,45 @@ def terminarz(dzien):
     _terminarz.clear()
     _terminarz[dzien] = (time.monotonic(), mecze)
     return mecze
+
+
+def pobierz_kursy(dzien):
+    """Kursy nierozpoczętych meczów dnia: jedno zapytanie na ligę (czasem więcej), ważne godzinę."""
+    for klucz in [k for k in _kursy if k[0] != dzien]:
+        del _kursy[klucz]
+    ligi = {(m["league"]["id"], m["league"].get("season")) for m in terminarz(dzien)
+            if m["fixture"]["status"]["short"] in NIEROZPOCZETE}
+    for liga, sezon in sorted(ligi):
+        zapis = _kursy.get((dzien, liga))
+        if zapis and time.monotonic() - zapis[0] < CACHE_KURSOW_S:
+            continue
+        znalezione, strona, stron = {}, 1, 1
+        while strona <= min(stron, MAKS_STRON_KURSOW):
+            params = {"league": liga, "season": sezon, "date": dzien.isoformat(), "timezone": str(STREFA),
+                      "bet": rynek.ZAKLAD_1X2, **({"page": strona} if strona > 1 else {})}
+            try:
+                odp = zapytaj_pilka("odds", params, pelna=True)
+            except api_pilka.StopApi:
+                raise
+            except api_pilka.BladApi:
+                break  # np. liga bez kursów w planie; pozostałe mogą się udać
+            znalezione.update(filter(lambda k: k[1], map(rynek.odczytaj, odp.get("response") or [])))
+            stron = (odp.get("paging") or {}).get("total") or 1
+            strona += 1
+        _kursy[dzien, liga] = (time.monotonic(), znalezione)
+
+
+def kursy_meczu(dzien, m, wpis):
+    """Kursy z dziennika, a przed meczem także świeżo pobrane. Tylko odczyt, bez zapytań."""
+    if wpis and wpis["kurs_a"] and (wpis["kursy_zrodlo"] != "api" or m["fixture"]["status"]["short"] not in NIEROZPOCZETE):
+        return {"dom": wpis["kurs_a"], "remis": wpis["kurs_remis"], "gosc": wpis["kurs_b"]}
+    if m["fixture"]["status"]["short"] in NIEROZPOCZETE:
+        k = _kursy.get((dzien, m["league"]["id"]), (0, {}))[1].get(m["fixture"]["id"])
+        if k:
+            return {p: k[p] for p in ("dom", "remis", "gosc")}
+    if wpis and wpis["kurs_a"]:
+        return {"dom": wpis["kurs_a"], "remis": wpis["kurs_remis"], "gosc": wpis["kurs_b"]}
+    return None
 
 
 def dzisiaj():
@@ -242,12 +287,13 @@ def mecze_dnia(data: date | None = None):
     """Mecze dnia z prognozami. Po rozpoczęciu meczu widać tylko prognozę zapisaną wcześniej."""
     zapisane = {w["zewn_id"]: w for w in dziennik().lista("pilka", limit=-1)}
     wynik = []
-    for m in terminarz(data or dzisiaj()):
+    dzien = data or dzisiaj()
+    for m in terminarz(dzien):
         dom, gosc, status = m["teams"]["home"], m["teams"]["away"], m["fixture"]["status"]["short"]
         wpis = {"id": m["fixture"]["id"], "start": m["fixture"]["date"], "status": status,
                 "rozgrywki": m["league"]["name"], "dom": dom["name"], "gosc": gosc["name"],
                 "gole_dom": m["goals"]["home"], "gole_gosc": m["goals"]["away"],
-                "prognoza": None, "uwagi": [], "w_dzienniku": str(m["fixture"]["id"]) in zapisane}
+                "prognoza": None, "kursy": None, "rynek": None, "roznica": None, "uwagi": [], "w_dzienniku": str(m["fixture"]["id"]) in zapisane}
         if wpis["w_dzienniku"]:
             z = zapisane[str(wpis["id"])]
             wpis["prognoza"] = {"dom": z["p_a"], "remis": z["p_remis"], "gosc": z["p_b"]}
@@ -258,8 +304,39 @@ def mecze_dnia(data: date | None = None):
                 wpis["uwagi"] = uwagi_o_lidze(m["league"]["id"]) + p["ostrzezenia"]
             except cechy.ZaMaloDanych as e:
                 wpis["uwagi"] = [str(e)]
+        wpis["kursy"] = kursy_meczu(dzien, m, zapisane.get(str(m["fixture"]["id"])))
+        if wpis["kursy"]:
+            wpis["rynek"] = rynek.bez_marzy(wpis["kursy"])
+            if wpis["prognoza"]:
+                wpis["roznica"] = {k: wpis["prognoza"][k] - wpis["rynek"][k] for k in wpis["rynek"]}
         wynik.append(wpis)
     return sorted(wynik, key=lambda w: w["start"])
+
+
+@app.post("/pilka/kursy", tags=["Piłka"])
+def odswiez_kursy(data: date | None = None):
+    """Pobiera kursy dnia i zapisuje je przy prognozach z dziennika. Potem widać je w /pilka/mecze."""
+    dzien = data or dzisiaj()
+    try:
+        pobierz_kursy(dzien)
+    finally:  # przy wyczerpanym limicie zapisujemy przynajmniej to, co już mamy
+        zapisane = zapisz_kursy_w_dzienniku(dzien)
+    return {"mecze_z_kursami": sum(len(k) for (d, _), (_, k) in _kursy.items() if d == dzien), "w_dzienniku": zapisane}
+
+
+def zapisz_kursy_w_dzienniku(dzien):
+    d, ile = dziennik(), 0
+    wpisy = {w["zewn_id"]: w for w in d.lista("pilka", limit=-1) if w["wynik"] is None}
+    for (kiedy, _), (_, mecze) in list(_kursy.items()):
+        for numer, k in mecze.items() if kiedy == dzien else ():
+            wpis = wpisy.get(str(numer))
+            if not wpis:
+                continue
+            try:
+                ile += d.ustaw_kursy(wpis["id"], k["dom"], k["gosc"], k["remis"], zrodlo="api")["kursy_zrodlo"] == "api"
+            except ValueError:
+                pass  # mecz już się zaczął: zostają ostatnie kursy sprzed meczu
+    return ile
 
 
 # --- Tenis ---
@@ -320,9 +397,16 @@ def dziennik_podsumowanie():
     return [dziennik().podsumowanie(s) for s in ("pilka", "tenis")]
 
 
+@app.get("/dziennik/szczegoly", tags=["Dziennik"])
+def dziennik_szczegoly(sport: Literal["pilka", "tenis"] = "pilka"):
+    """Skuteczność w czasie i w podziale na rozgrywki."""
+    d = dziennik()
+    return {"przebieg": d.przebieg(sport), "rozgrywki": d.wedlug_rozgrywek(sport)}
+
+
 @app.post("/dziennik/pilka/dzien", tags=["Dziennik"])
 def zapisz_dzien(data: date | None = None):
-    """Zapisuje prognozy wszystkich nierozpoczętych meczów dnia. Można powtarzać."""
+    """Zapisuje prognozy i kursy nierozpoczętych meczów dnia. Można powtarzać, żeby odświeżyć kursy."""
     d, nowe, pominiete = dziennik(), 0, 0
     for m in mecze_dnia(data):
         if m["w_dzienniku"]:
@@ -337,7 +421,12 @@ def zapisz_dzien(data: date | None = None):
             nowe += nowy
         except ValueError:  # zaczął się, a terminarz jest sprzed kilku minut
             pominiete += 1
-    return {"zapisane": nowe, "pominiete": pominiete}
+    kursy, blad = 0, None
+    try:
+        kursy = odswiez_kursy(data)["w_dzienniku"]
+    except api_pilka.BladApi as e:  # prognozy są już zapisane, więc brak kursów to tylko uwaga
+        blad = str(e)
+    return {"zapisane": nowe, "pominiete": pominiete, "z_kursami": kursy, "blad_kursow": blad}
 
 
 @app.post("/dziennik/pilka", tags=["Dziennik"], status_code=201)

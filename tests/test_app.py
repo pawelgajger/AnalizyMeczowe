@@ -53,7 +53,7 @@ def test_analiza_zapis_kursy_i_wynik(app):
     c.close()
     app.run()
     klik(app, "Zapisz wynik")  # domyślnie wygrana gospodarza
-    assert app.dataframe[0].value["Wynik"][0] == "Łódź"
+    assert app.dataframe[-1].value["Wynik"][0] == "Łódź"
     assert "100.0%" in [m.value for m in app.metric]
 
 
@@ -66,7 +66,25 @@ def test_mecze_dnia_pytaja_api_tylko_po_kliknieciu(app, api):
     assert t.loc[""][["1", "Dziennik"]].tolist() == ["50.0%", "✅"]
     assert t.loc["1:0 (1H)"]["1"] == "–"
     app.run()
-    assert len(api["zapytania"]) == 1
+    assert [z[0] for z in api["zapytania"]] == ["fixtures", "odds"]
+
+
+def test_roznica_z_rynkiem_i_wykres(app, api):
+    from dziennik import Dziennik
+    from test_backend import kursy_api
+    api["odp"] = [mecz(100, TERAZ + timedelta(minutes=5))]
+    api["kursy"] = [kursy_api(100, ("4.00", "4.00", "2.00"))]
+    strona(app, "📅 Mecze dnia")
+    klik(app, "Pobierz kursy")
+    t = app.dataframe[0].value
+    assert t["Największa różnica"][0] == "⚠️ 2: model -30 pp" and t["Rynek 1 / X / 2"][0] == "25.0% / 25.0% / 50.0%"
+    d, dawno = Dziennik(), TERAZ - timedelta(days=60)
+    for i in range(15):
+        w, _ = d.zapisz("pilka", i, dawno + timedelta(days=i), f"A{i}", f"B{i}", .5, .3, .2, "Liga", teraz=dawno - timedelta(days=1))
+        d.ustaw_wynik(w["id"], "a")
+    strona(app, "📒 Dziennik")
+    assert any("narastająco" in m.value for m in app.markdown)
+    assert app.dataframe[0].value["Trafność"][0] == "100.0%"
 
 
 def test_tenis(app):
