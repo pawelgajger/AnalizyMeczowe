@@ -1,0 +1,147 @@
+import sqlite3
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import backend
+import pobieranie_danych as pob
+from dziennik import Dziennik
+
+TERAZ = datetime.now(timezone.utc)
+
+
+class Model:
+    def predict_proba(self, x):
+        return np.array([[0.2, 0.3, 0.5]])
+
+
+def mecz(i, start, status="NS", gole=(None, None), po90=None, dom=1, gosc=2, liga=39):
+    return {"fixture": {"id": i, "date": start.isoformat(), "status": {"short": status}},
+            "league": {"id": liga, "name": "Liga"},
+            "teams": {"home": {"id": dom, "name": "Łódź"}, "away": {"id": gosc, "name": "Beta"}},
+            "goals": {"home": gole[0], "away": gole[1]},
+            "score": {"fulltime": dict(zip(("home", "away"), po90 or gole))}}
+
+
+@pytest.fixture
+def klient(tmp_path, monkeypatch):
+    """Pusty folder roboczy z małą bazą; żadne żądanie nie wychodzi do sieci."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FOOTBALL_API_KEY", raising=False)
+    monkeypatch.setattr(pob.requests, "get", lambda *a, **k: pytest.fail("prawdziwe zapytanie do sieci"))
+    c = sqlite3.connect("sports_data.db")
+    pob.setup_database(c)
+    pob.zapisz_mecze(c, 39, 2026, [mecz(i, TERAZ - timedelta(days=20 - i), "FT", (i % 3, 1)) for i in range(6)])
+    c.close()
+    Path("model_pilka.joblib").write_bytes(b"x")
+    monkeypatch.setattr(backend.cechy, "wczytaj_model", lambda p: Model())
+    for f in (backend._model, backend._historia, backend._elo):
+        f.cache_clear()
+    backend._terminarz.clear()
+    return TestClient(backend.app)
+
+
+@pytest.fixture
+def api(monkeypatch):
+    """Podstawione API-Football; zwraca listę zapytań i odpowiedzi do ustawienia."""
+    monkeypatch.setenv("FOOTBALL_API_KEY", "k")
+    stan = {"zapytania": [], "odp": []}
+
+    def zapytaj(sciezka, params, klucz, czekaj):
+        assert czekaj is False
+        stan["zapytania"].append((sciezka, params))
+        return stan["odp"]
+    monkeypatch.setattr(pob, "zapytaj", zapytaj)
+    return stan
+
+
+def test_bez_klucza_i_danych_tenisa_dziala_reszta(klient):
+    s = klient.get("/stan").json()
+    assert s["klucz_pilka"] is False and s["pilka"]["gotowa"] and not s["tenis"]["gotowy"]
+    assert klient.get("/pilka/mecze").status_code == 503
+    assert klient.get("/tenis/gracze", params={"tour": "ATP", "szukaj": "ab"}).status_code == 503
+    p = klient.get("/pilka/prognoza", params={"dom_id": 1, "gosc_id": 2}).json()
+    assert (p["dom"], p["remis"], p["gosc"]) == (0.5, 0.3, 0.2)
+    assert p["forma_dom"]["xg"] is None  # NaN nie jest poprawnym JSON-em
+    assert klient.get("/pilka/prognoza", params={"dom_id": 1, "gosc_id": 9}).status_code == 422
+    assert klient.get("/pilka/druzyny", params={"szukaj": "bet"}).json() == [{"id": 2, "nazwa": "Beta"}]
+    assert klient.get("/pilka/druzyny", params={"szukaj": "łódź"}).json() == [{"id": 1, "nazwa": "Łódź"}]
+
+
+def test_blad_api_to_502(klient, monkeypatch):
+    monkeypatch.setenv("FOOTBALL_API_KEY", "tajny")
+
+    def blad(*a, **k):
+        raise pob.StopApi("limit")
+    monkeypatch.setattr(pob, "zapytaj", blad)
+    r = klient.get("/pilka/mecze")
+    assert r.status_code == 502 and "tajny" not in r.text
+
+
+def test_mecze_dnia_i_dziennik_od_zapisu_do_rozliczenia(klient, api, monkeypatch):
+    api["odp"] = [mecz(100, TERAZ + timedelta(hours=2)), mecz(101, TERAZ - timedelta(hours=1), "1H", (1, 0)),
+                  mecz(102, TERAZ + timedelta(hours=3), gosc=9), mecz(103, TERAZ + timedelta(hours=3), liga=99999)]
+    m = {x["id"]: x for x in klient.get("/pilka/mecze").json()}
+    assert set(m) == {100, 101, 102}
+    assert m[100]["prognoza"]["dom"] == 0.5
+    assert m[101]["prognoza"] is None  # trwający mecz: żadnej prognozy po fakcie
+    assert m[102]["prognoza"] is None and "Za mało" in m[102]["uwagi"][0]
+
+    assert klient.post("/dziennik/pilka/dzien").json() == {"zapisane": 1, "pominiete": 2}
+    assert klient.post("/dziennik/pilka/dzien").json()["zapisane"] == 0
+    assert len(api["zapytania"]) == 1  # terminarz z pamięci podręcznej
+    wpis = klient.get("/dziennik").json()[0]
+    url = f"/dziennik/{wpis['id']}"
+    assert klient.put(url + "/kursy", json={"a": 2, "b": 4}).status_code == 422
+    assert klient.put(url + "/kursy", json={"a": 2, "b": 4, "remis": 4}).status_code == 200
+    assert klient.put(url + "/wynik", json={"wynik": "a"}).status_code == 422  # jeszcze przed meczem
+
+    with sqlite3.connect("dziennik.db") as c:  # upływ czasu
+        c.execute("UPDATE prognozy SET start = ?", ((TERAZ - timedelta(hours=3)).isoformat(),))
+    c.close()
+    api["odp"] = [mecz(100, TERAZ, "AET", (2, 1), po90=(1, 1))]
+    assert klient.post("/dziennik/pilka/rozlicz").json() == {"rozliczone": 1, "nadal_oczekuja": 0}
+    assert api["zapytania"][-1] == ("fixtures", {"ids": "100"})
+    assert klient.get("/dziennik").json()[0]["wynik"] == "remis"  # po 90 minutach, nie po dogrywce
+    p = klient.get("/dziennik/podsumowanie").json()[0]
+    assert p["model"]["trafnosc"] == 0 and p["model"]["log_loss"] == pytest.approx(-np.log(0.3))
+    assert p["porownanie_z_kursami"]["bukmacherzy"]["log_loss"] == pytest.approx(-np.log(0.25))
+
+
+def test_tenis_od_prognozy_do_wyniku(klient):
+    from test_tenis import dane
+    Path("dane_tenis").mkdir()
+    dane(1500).to_csv("dane_tenis/a.csv", index=False)
+    assert "A1" in klient.get("/tenis/gracze", params={"tour": "ATP", "szukaj": "a1"}).json()
+    zapytanie = {"tour": "ATP", "nawierzchnia": "Clay", "a": "A0", "b": "A1"}
+    p = klient.get("/tenis/prognoza", params=zapytanie).json()
+    start = (TERAZ + timedelta(hours=5)).isoformat()
+    r = klient.post("/dziennik/tenis", json={**zapytanie, "start": start})
+    assert r.status_code == 201 and r.json()["p_a"] == p["a"] and r.json()["p_remis"] is None
+    odwrotnie = klient.post("/dziennik/tenis", json={**zapytanie, "a": "A1", "b": "A0", "start": start}).json()
+    assert odwrotnie["id"] == r.json()["id"]  # ten sam mecz z zamienionymi graczami
+    assert klient.put(f"/dziennik/{r.json()['id']}/wynik", json={"wynik": "remis"}).status_code == 422
+    assert klient.put(f"/dziennik/{r.json()['id']}/wynik", json={"wynik": "anulowany"}).status_code == 200
+    assert klient.put("/dziennik/999/wynik", json={"wynik": "a"}).status_code == 404
+    assert klient.post("/dziennik/tenis", json={**zapytanie, "start": "2030-01-01T10:00:00"}).status_code == 422
+
+
+def test_nie_mozna_zapisac_po_rozpoczeciu(tmp_path):
+    d = Dziennik(tmp_path / "d.db")
+    with pytest.raises(ValueError):
+        d.zapisz("pilka", 1, TERAZ - timedelta(minutes=1), "A", "B", .5, .3, .2)
+    assert d.lista() == []
+
+
+def test_szybkie_zapytanie_nie_czeka_na_limit(monkeypatch):
+    class R:
+        status_code = 429
+    monkeypatch.setattr(pob.time, "sleep", lambda s: pytest.fail("czekanie"))
+    monkeypatch.setattr(pob.requests, "get", lambda *a, **k: R())
+    with pytest.raises(pob.StopApi):
+        pob.zapytaj("x", {}, "k", czekaj=False)

@@ -54,19 +54,27 @@ class StopApi(BladApi):
     """Dalsze zapytania nie mają sensu: limit dzienny albo zły klucz."""
 
 
-def zapytaj(sciezka, params, klucz):
-    """Zwraca listę wyników. API zgłasza błędy także w odpowiedziach ze statusem 200."""
-    for _ in range(PROBY):
-        time.sleep(PRZERWA_S)
+def zapytaj(sciezka, params, klucz, czekaj=True):
+    """Zwraca listę wyników. API zgłasza błędy także w odpowiedziach ze statusem 200.
+
+    czekaj=False: jedna próba bez przerw, dla aplikacji, w której ktoś czeka na odpowiedź.
+    """
+    for _ in range(PROBY if czekaj else 1):
+        if czekaj:
+            time.sleep(PRZERWA_S)
         try:
             r = requests.get(f"https://{API_HOST}/{sciezka}", params=params, timeout=30,
                              headers={"x-rapidapi-host": API_HOST, "x-rapidapi-key": klucz})
         except requests.RequestException as e:
+            if not czekaj:
+                raise StopApi(f"Problem z połączeniem ({type(e).__name__}).")
             print(f"Problem z połączeniem ({type(e).__name__}), ponawiam...")
             time.sleep(5)
             continue
         if r.status_code in (401, 403):
             raise StopApi(f"API odrzuciło klucz (HTTP {r.status_code}).")
+        if not czekaj and (r.status_code == 429 or r.status_code >= 500):
+            raise StopApi(f"API chwilowo niedostępne lub limit zapytań (HTTP {r.status_code}).")
         if r.status_code == 429:
             print("Limit zapytań na minutę, czekam 60 sekund...")
             time.sleep(60)
@@ -82,11 +90,11 @@ def zapytaj(sciezka, params, klucz):
         if not bledy:
             return dane.get("response", [])
         if isinstance(bledy, dict):
-            if "rateLimit" in bledy:
+            if "rateLimit" in bledy and czekaj:
                 print("Limit zapytań na minutę, czekam 60 sekund...")
                 time.sleep(60)
                 continue
-            if {"requests", "token", "access"} & bledy.keys():
+            if {"requests", "token", "access", "rateLimit"} & bledy.keys():
                 raise StopApi(str(bledy))
         raise BladApi(str(bledy))
     raise StopApi(f"Brak poprawnej odpowiedzi po {PROBY} próbach.")
@@ -106,6 +114,7 @@ def setup_database(conn):
         fouls INTEGER, corners INTEGER, expected_goals REAL,
         FOREIGN KEY(match_id) REFERENCES matches(match_id)
     )""")
+    conn.execute("CREATE TABLE IF NOT EXISTS teams (team_id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_stats_match ON match_stats(match_id)")
     kolumny = {w[1] for w in conn.execute("PRAGMA table_info(matches)")}
     if "stats_unavailable" not in kolumny:
@@ -145,6 +154,10 @@ def zapisz_mecze(conn, league_id, season, mecze):
             home_goals = excluded.home_goals, away_goals = excluded.away_goals
         """, (m["fixture"]["id"], league_id, season, m["fixture"]["date"],
               m["teams"]["home"]["id"], m["teams"]["away"]["id"], gole["home"], gole["away"]))
+        for druzyna in m["teams"].values():
+            if druzyna.get("name"):
+                conn.execute("INSERT INTO teams VALUES (?, ?) ON CONFLICT(team_id) DO UPDATE SET name = excluded.name",
+                             (druzyna["id"], druzyna["name"]))
         ile += 1
     conn.commit()
     return ile
