@@ -19,3 +19,6 @@ Thumbs.db
 
 # Pliki z wynikami tenisa (pobierane osobno)
 dane_tenis/
+
+# Prywatny dziennik prognoz
+dziennik.db*

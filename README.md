@@ -48,6 +48,30 @@ A football match prediction and analysis tool combining a **logistic regression*
 
 Run the tests with `python -m pytest tests`.
 
+## Backend (REST API)
+
+```bash
+uvicorn backend:app
+```
+
+Open http://127.0.0.1:8000/docs to see and try every endpoint. There is no login, so run it only locally.
+
+| Endpoint | Needs API key | Purpose |
+|---|---|---|
+| `GET /stan` | no | What is configured and how fresh the data is |
+| `GET /pilka/prognoza` | no | Football prediction by team IDs |
+| `GET /pilka/druzyny` | only for teams not in the database | Team search |
+| `GET /pilka/mecze` | yes | Matches of the day with predictions |
+| `GET /tenis/gracze`, `GET /tenis/prognoza` | no, but needs `dane_tenis/` | Tennis players and predictions |
+| `POST /dziennik/pilka/dzien` | yes | Save predictions for the day's matches |
+| `POST /dziennik/pilka/rozlicz` | yes | Fetch results of saved matches |
+| `POST /dziennik/pilka`, `POST /dziennik/tenis` | no | Save one prediction manually |
+| `PUT /dziennik/{id}/wynik`, `PUT /dziennik/{id}/kursy` | no | Enter a result or pre-match odds |
+| `GET /dziennik`, `GET /dziennik/podsumowanie` | no | Saved predictions and real accuracy |
+
+Predictions can be saved only before kick-off and never change. The journal lives in `dziennik.db`, which git ignores.
+Football results in the journal are after 90 minutes. Optional `.env` setting: `STREFA_CZASOWA` (default `Europe/Warsaw`).
+
 ## Tennis (work in progress)
 
 `tenis.py` rates ATP and WTA players with overall and per-surface Elo. It has only been tested on synthetic data so far.
@@ -75,6 +99,8 @@ python tenis.py prognoza ATP Clay "Player A." "Player B."
 | `analiza_model.py` | Model evaluation & training |
 | `pobieranie_danych.py` | Fetches historical match data into SQLite |
 | `przewidywanie.py` | Prediction logic & Gemini commentary |
+| `backend.py` | REST API |
+| `dziennik.py` | Prediction journal (SQLite) |
 | `tenis.py` | Tennis Elo model, evaluation & predictions |
 | `szukaj_ligi.py` | Helper script to look up API-Football league IDs |
 | `.env.example` | Template for required environment variables |
