@@ -60,6 +60,7 @@ def test_przycisk_w_aplikacji(app, monkeypatch):
     assert przycisk().disabled
     monkeypatch.setenv("FOOTBALL_API_KEY", "k" * 12)
     app.run()
+    assert not przycisk().disabled
     start = []
     monkeypatch.setattr(aktualizacja, "uruchom", lambda: start.append(1))
     klik(app, "Aktualizuj dane i model")

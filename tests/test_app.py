@@ -96,3 +96,14 @@ def test_tenis(app):
     app.selectbox[3].set_value("A1").run()
     assert not app.exception and len(app.metric) == 3
     assert "A0 – A1" in klik(app, "Zapisz").success[0].value
+
+
+def test_kontuzje_i_sklady_w_meczach_dnia(app, api):
+    from test_backend import kontuzja
+    api["odp"] = [mecz(100, TERAZ + timedelta(minutes=5))]
+    api["kontuzje"] = [kontuzja(100, 1, 7)]
+    strona(app, "📅 Mecze dnia")
+    klik(app, "Pokaż mecze")
+    klik(app, "Pobierz kontuzje dnia")
+    assert app.dataframe[0].value["Nieobecni"][0] == "1 / 0" and app.dataframe[1].value["Zawodnik"][0] == "Z7"
+    assert "Składów jeszcze nie ma" in klik(app, "Pobierz składy").info[0].value

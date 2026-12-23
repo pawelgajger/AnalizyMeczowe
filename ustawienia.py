@@ -9,7 +9,7 @@ from pathlib import Path
 from dotenv import load_dotenv, set_key, unset_key
 
 PLIK_ENV = Path(__file__).resolve().parent / ".env"
-KLUCZE = ("FOOTBALL_API_KEY", "GEMINI_API_KEY")
+KLUCZE = ("FOOTBALL_API_KEY", "TENNIS_API_KEY", "GEMINI_API_KEY")
 
 load_dotenv(PLIK_ENV)
 

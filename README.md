@@ -24,6 +24,7 @@ A football match prediction and analysis tool combining a **logistic regression*
 
 2. **Add API keys** on the ⚙️ Ustawienia page of the app, or copy `.env.example` to `.env` and fill them in:
    - `FOOTBALL_API_KEY` — your API-Football key
+   - `TENNIS_API_KEY` — your API-Tennis key from api-tennis.com (optional)
    - `GEMINI_API_KEY` — your Google Gemini API key (optional)
 
    Both ways use the same local `.env` file, which git ignores. The app accepts connections only from this computer (`.streamlit/config.toml`), because anyone who can open it could replace the keys. Optional: `GEMINI_MODEL` selects another Gemini model.
@@ -55,7 +56,11 @@ Open http://127.0.0.1:8000/docs to see and try every endpoint. There is no login
 | `GET /pilka/prognoza` | no | Football prediction by team IDs |
 | `GET /pilka/druzyny` | only for teams not in the database | Team search |
 | `GET /pilka/mecze` | yes | Matches of the day with predictions |
-| `GET /tenis/gracze`, `GET /tenis/prognoza` | no, but needs `dane_tenis/` | Tennis players and predictions |
+| `GET /tenis/gracze`, `GET /tenis/prognoza` | no, but needs tennis data | Tennis players and predictions |
+| `GET /tenis/mecze`, `POST /tenis/kursy` | API-Tennis | ATP and WTA singles of the day, odds |
+| `GET /tenis/ocena` | no, but needs tennis data | Accuracy on the newest 20% of matches |
+| `POST /pilka/nieobecni`, `GET /pilka/sklady` | yes | Injuries and suspensions of the day, line-ups of one match |
+| `POST /dziennik/tenis/dzien`, `POST /dziennik/tenis/rozlicz` | API-Tennis | Save the day's tennis predictions, fetch results |
 | `POST /pilka/kursy` | yes | Fetch the day's odds (about one request per league) |
 | `POST /dziennik/pilka/dzien` | yes | Save predictions and odds for the day's matches |
 | `POST /dziennik/pilka/rozlicz` | yes | Fetch results of saved matches |
@@ -67,10 +72,12 @@ Open http://127.0.0.1:8000/docs to see and try every endpoint. There is no login
 Predictions can be saved only before kick-off and never change. The journal lives in `dziennik.db`, which git ignores.
 Football results in the journal are after 90 minutes. Optional `.env` setting: `STREFA_CZASOWA` (default `Europe/Warsaw`).
 
-## Tennis (work in progress)
+## Tennis
 
 `tenis.py` rates ATP and WTA players with overall and per-surface Elo. It has only been tested on synthetic data so far.
-Put yearly result files in the tennis-data.co.uk layout (`.xlsx` or `.csv`) into `dane_tenis/`, then:
+
+With a `TENNIS_API_KEY`, the update downloads up to three years of ATP and WTA singles and tournament surfaces into `dane/tenis.db` (about 300 requests plus one per tournament the first time, a few per day later). An interrupted download continues next time.
+Without the key, put yearly result files in the tennis-data.co.uk layout (`.xlsx` or `.csv`) into `dane_tenis/`; matches of the day are then unavailable. Retirements and walkovers count neither in training nor in the journal.
 
 ```bash
 python tenis.py ocena
@@ -85,6 +92,7 @@ The working database, model and evaluation live in `dane/`, which git ignores, s
 
 ## Limitations
 
+- Injuries and line-ups are shown for information; the model does not use them.
 - A prediction needs at least 5 matches of each team in the database; otherwise the app refuses instead of guessing.
 - Results include extra time, so cup matches decided there count as a win, not a draw.
 - Beating the baseline does not mean beating bookmaker odds; the model has not been compared with them.
@@ -106,5 +114,6 @@ The working database, model and evaluation live in `dane/`, which git ignores, s
 | `wyszukiwarka.py` | Team search |
 | `gemini.py` | AI commentary |
 | `tenis.py` | Tennis Elo model, evaluation & predictions |
+| `tenis_api.py` | Tennis history, fixtures and odds from API-Tennis |
 | `szukaj_ligi.py` | Helper script to look up API-Football league IDs |
 | `.env.example` | Template for required environment variables |

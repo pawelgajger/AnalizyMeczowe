@@ -142,7 +142,7 @@ def opis_roznicy(r):
     if not r:
         return ""
     k = max(r, key=lambda k: abs(r[k]))
-    znak = {"dom": "1", "remis": "X", "gosc": "2"}[k]
+    znak = {"dom": "1", "remis": "X", "gosc": "2", "a": "1", "b": "2"}[k]
     return f"{'⚠️ ' if abs(r[k]) >= DUZA_ROZNICA else ''}{znak}: model {r[k] * 100:+.0f} pp"
 
 
@@ -190,6 +190,7 @@ def strona_mecze_dnia():
             "1": procent(p["dom"]), "X": procent(p["remis"]), "2": procent(p["gosc"]),
             **({"Rynek 1 / X / 2": " / ".join(procent(m["rynek"][k]) for k in ("dom", "remis", "gosc")) if m["rynek"] else "",
                 "Największa różnica": opis_roznicy(m["roznica"])} if sa_kursy else {}),
+            **({"Nieobecni": f"{len(m['nieobecni']['dom'])} / {len(m['nieobecni']['gosc'])}"} if m["nieobecni"] else {}),
             "Wynik": "" if m["gole_dom"] is None else f"{m['gole_dom']}:{m['gole_gosc']} ({m['status']})",
             "Dziennik": "✅" if m["w_dzienniku"] else "", "Uwagi": " ".join(m["uwagi"])})
     st.dataframe(wiersze, hide_index=True, width="stretch")
@@ -198,19 +199,130 @@ def strona_mecze_dnia():
         st.caption(f"Rynek to szanse wynikające ze środkowych kursów wielu bukmacherów, bez marży. ⚠️ oznacza różnicę "
                    f"co najmniej {DUZA_ROZNICA * 100:.0f} punktów procentowych. Zwykle znaczy to, że rynek wie coś, "
                    "czego nie wie model (kontuzje, składy), a nie że trafiła się okazja.")
+    szczegoly_meczu(dzien, mecze)
+
+
+def szczegoly_meczu(dzien, mecze):
+    st.markdown("#### Kontuzje i składy")
+    k1, k2, k3 = st.columns([2, 1, 1], vertical_alignment="bottom")
+    po_id = {m["id"]: m for m in mecze}  # numery, bo dane meczu zmieniają się po pobraniu kontuzji
+    m = po_id[k1.selectbox("Mecz", list(po_id), format_func=lambda i: f"{po_id[i]['dom']} – {po_id[i]['gosc']}")]
+    if k2.button("Pobierz kontuzje dnia", width="stretch", help="Zwykle jedno zapytanie na wszystkie mecze."):
+        try:
+            if not backend.pobierz_nieobecnych(dzien)["zawodnicy"]:
+                st.toast("API nie podaje żadnych nieobecnych w tym dniu.")
+            st.session_state["mecze_dnia"] = (dzien, backend.mecze_dnia(dzien))
+            st.rerun()
+        except BLEDY as e:
+            st.error(str(e))
+    if k3.button("Pobierz składy", width="stretch", help="Jedno zapytanie. Składy pojawiają się krótko przed meczem."):
+        try:
+            st.session_state["sklady"] = (m["id"], backend.sklady(m["id"]))
+        except BLEDY as e:
+            st.error(str(e))
+    if m["nieobecni"]:
+        for kolumna, strona in zip(st.columns(2), ("dom", "gosc")):
+            with kolumna:
+                st.text(f"Nieobecni: {m[strona]}")
+                if m["nieobecni"][strona]:
+                    st.dataframe([{"Zawodnik": z["zawodnik"], "Status": z["status"], "Powód": z["powod"]}
+                                  for z in m["nieobecni"][strona]], hide_index=True, width="stretch")
+                else:
+                    st.caption("API nikogo nie podaje. W mniejszych ligach może to oznaczać brak danych.")
+        st.caption("Model nie uwzględnia nieobecnych. Gdy brakuje ważnych zawodników, traktuj prognozę ostrożniej.")
+    numer, druzyny = st.session_state.get("sklady", (None, None))
+    if numer == m["id"]:
+        if not druzyny:
+            st.info("Składów jeszcze nie ma.")
+        for kolumna, d in zip(st.columns(2), druzyny):
+            with kolumna:
+                st.text(f"{d['druzyna']} ({d['ustawienie'] or 'ustawienie nieznane'})")
+                st.dataframe([{"Nr": z["nr"], "Zawodnik": z["zawodnik"], "Pozycja": z["pozycja"]} for z in d["sklad"]],
+                             hide_index=True, width="stretch", height=35 * (len(d["sklad"]) + 1) + 3)
 
 
 # --- Tenis ---
 
 def strona_tenis():
+    czesci = {"Pojedynczy mecz": mecz_tenisowy, "Mecze dnia": mecze_dnia_tenis, "Ocena modelu": ocena_tenisa}
+    czesci[st.radio("Tenis", list(czesci), horizontal=True, label_visibility="collapsed")]()
+
+
+def mecze_dnia_tenis():
+    k1, k2, k3, k4 = st.columns([2, 1, 1, 1], vertical_alignment="bottom")
+    dzien = k1.date_input("Dzień", value=backend.dzisiaj(), format="DD.MM.YYYY")
+    pokaz = k2.button("Pokaż mecze", width="stretch")
+    kursy = k3.button("Pobierz kursy", width="stretch")
+    zapisz = k4.button("Zapisz prognozy dnia", width="stretch", help="Zapisuje prognozy razem z kursami.")
+    if pokaz or kursy or zapisz:
+        st.session_state.pop("tenis_dnia", None)
+        try:
+            with st.spinner("Pobieram terminarz..."):
+                if zapisz:
+                    z = backend.zapisz_dzien_tenis(dzien)
+                    st.success(f"Zapisane w dzienniku: {z['zapisane']}, pominięte: {z['pominiete']}. "
+                               f"Mecze z kursami: {z['z_kursami']}.")
+                    if z["blad_kursow"]:
+                        st.warning(f"Nie udało się pobrać kursów: {z['blad_kursow']}")
+                elif kursy:
+                    try:
+                        if not backend.odswiez_kursy_tenis(dzien)["mecze_z_kursami"]:
+                            st.info("API nie ma jeszcze kursów na te mecze.")
+                    except BladApi as e:
+                        st.warning(f"Nie udało się pobrać kursów: {e}")
+                st.session_state["tenis_dnia"] = (dzien, backend.mecze_dnia_tenis(dzien))
+        except BLEDY as e:
+            st.error(str(e))
+    zapisany = st.session_state.get("tenis_dnia")
+    if not zapisany or zapisany[0] != dzien:
+        st.info("Wybierz dzień i kliknij „Pokaż mecze”. Zobaczysz single ATP i WTA.")
+        return
+    mecze = zapisany[1]
+    if not mecze:
+        st.info("Brak meczów ATP i WTA w tym dniu.")
+        return
+    sa_kursy = any(m["rynek"] for m in mecze)
+    st.dataframe([{
+        "Start": czas(m["start"]) if m["start"] else "nieustalony", "Turniej": f"{m['tour']} {m['turniej']}",
+        "Nawierzchnia": NAWIERZCHNIE.get(m["nawierzchnia"], m["nawierzchnia"] or "?"), "Mecz": f"{m['a']} – {m['b']}",
+        "1": procent(m["prognoza"] and m["prognoza"]["a"]), "2": procent(m["prognoza"] and m["prognoza"]["b"]),
+        **({"Rynek 1 / 2": f"{procent(m['rynek']['a'])} / {procent(m['rynek']['b'])}" if m["rynek"] else "",
+            "Największa różnica": opis_roznicy(m["roznica"])} if sa_kursy else {}),
+        "Wynik": f"{m['wynik']} ({m['status']})" if m["wynik"] else "", "Dziennik": "✅" if m["w_dzienniku"] else "",
+        "Uwagi": " ".join(m["uwagi"])} for m in mecze], hide_index=True, width="stretch")
+    st.caption("Po rozpoczęciu meczu widać tylko prognozę zapisaną wcześniej w dzienniku.")
+    if sa_kursy:
+        st.caption("Rynek to szanse ze środkowych kursów, bez marży. Przy ⚠️ rynek zwykle wie coś, czego nie wie model, "
+                   "na przykład o kontuzji.")
+
+
+def ocena_tenisa():
+    try:
+        with st.spinner("Liczę..."):
+            ocena = backend.ocena_tenisa()
+    except BLEDY as e:
+        st.info(f"Ocena czeka na dane. {e}")
+        return
+    st.dataframe([{"Cykl": tour, "Mecze": o["mecze"], "Od": o["od"], "Trafność": procent(o["trafnosc"]),
+                   "Zapowiadana": procent(o["zapowiadana"]), "Log loss": f"{o['log_loss']:.3f}"}
+                  for tour, o in ocena.items()], hide_index=True, width="stretch")
+    st.caption("Najnowsze 20% meczów; każda prognoza korzysta tylko z wcześniejszych dni. Zgadywanie daje 50% i log loss "
+               "0,693 (mniej = lepiej). Porównanie z bukmacherami zbiera Dziennik.")
+
+
+NAWIERZCHNIE = {"Hard": "twarda", "Clay": "mączka", "Grass": "trawa", "Carpet": "dywan"}
+
+
+def mecz_tenisowy():
     try:
         elo = backend.elo()
     except BLEDY as e:
-        st.info(f"Tenis czeka na dane. {e}. Wymagany układ plików opisuje README.")
+        st.info(f"Tenis czeka na dane. Dodaj klucz API-Tennis w Ustawieniach i kliknij „Aktualizuj dane i model”. ({e})")
         return
     k1, k2 = st.columns(2)
     tour = k1.selectbox("Cykl", sorted({t for t, _ in elo.ostatni_mecz}))
-    nawierzchnia = k2.selectbox("Nawierzchnia", sorted({n for t, n, _ in elo.mecze if t == tour and n}))
+    nawierzchnia = k2.selectbox("Nawierzchnia", sorted({n for t, n, _ in elo.mecze if t == tour and n}),
+                                format_func=lambda n: NAWIERZCHNIE.get(n, n))
     gracze = sorted(g for t, g in elo.ostatni_mecz if t == tour)
     k1, k2 = st.columns(2)
     a = k1.selectbox("Pierwszy gracz", gracze, index=None, placeholder="Wybierz lub wpisz")
@@ -336,12 +448,13 @@ def wykonaj(akcja):
 
 
 def strona_dziennik():
-    if st.button("Pobierz wyniki meczów piłkarskich"):
-        try:
-            r = backend.rozlicz()
-            st.success(f"Rozliczone: {r['rozliczone']}, nadal czekają: {r['nadal_oczekuja']}.")
-        except BLEDY as e:
-            st.error(str(e))
+    if st.button("Pobierz wyniki meczów"):
+        for sport, rozlicz in (("Piłka", backend.rozlicz), ("Tenis", backend.rozlicz_tenis)):
+            try:
+                r = rozlicz()
+                st.success(f"{sport}: rozliczone {r['rozliczone']}, nadal czekają {r['nadal_oczekuja']}.")
+            except BLEDY as e:
+                st.error(f"{sport}: {e}")
     d = backend.dziennik()
     wpisy = d.lista(limit=1000)
     if not wpisy:
@@ -372,6 +485,13 @@ def strona_dziennik():
 def sprawdz_pilke():
     k = backend.sprawdz_klucz_pilka()
     return f"Klucz działa. Plan {k['plan']}, dziś zużyto {k['zuzyte']} z {k['limit']} zapytań."
+
+
+def sprawdz_tenis():
+    cykle = backend.sprawdz_klucz_tenis()
+    if not cykle:
+        raise ValueError("Twój plan API-Tennis nie obejmuje singli ATP ani WTA.")
+    return f"Klucz działa. Dostępne cykle: {', '.join(cykle)}."
 
 
 def sprawdz_gemini():
@@ -436,9 +556,9 @@ def panel_aktualizacji():
         st.write(f"Ostatnia aktualizacja: {czas(s['koniec'])}. {s['komunikat']}")
     elif s:
         st.warning("Poprzednia aktualizacja została przerwana. Pobrane dane są zapisane.")
-    klucz = ustawienia.klucz("FOOTBALL_API_KEY") is not None
+    klucz = any(ustawienia.klucz(k) for k in ("FOOTBALL_API_KEY", "TENNIS_API_KEY"))
     if st.button("Aktualizuj dane i model", type="primary", disabled=not klucz,
-                 help=None if klucz else "Najpierw dodaj klucz API-Football."):
+                 help=None if klucz else "Najpierw dodaj klucz API-Football albo API-Tennis."):
         aktualizacja.uruchom()
         st.session_state["aktualizacja_trwala"] = True
         st.rerun(scope="fragment")
@@ -447,11 +567,14 @@ def panel_aktualizacji():
 def strona_ustawienia():
     st.caption("Klucze są zapisane tylko na tym komputerze, w pliku .env, którego git nie wysyła. "
                "Aplikacja nigdy nie pokazuje zapisanego klucza.")
-    k1, k2 = st.columns(2)
+    k1, k2, k3 = st.columns(3)
     with k1:
         pole_klucza("FOOTBALL_API_KEY", "⚽ API-Football", "Mecze dnia, nazwy drużyn i wyniki. "
                     "Klucz znajdziesz na dashboard.api-football.com.", sprawdz_pilke)
     with k2:
+        pole_klucza("TENNIS_API_KEY", "🎾 API-Tennis", "Historia, mecze dnia i kursy ATP i WTA. "
+                    "Klucz znajdziesz po zalogowaniu na api-tennis.com.", sprawdz_tenis)
+    with k3:
         pole_klucza("GEMINI_API_KEY", "🤖 Google Gemini", "Komentarze AI (opcjonalnie). "
                     "Klucz utworzysz na aistudio.google.com/apikey.", sprawdz_gemini)
 

@@ -7,7 +7,7 @@ import os
 import sqlite3
 import threading
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -21,6 +21,7 @@ import cechy
 import kursy as rynek
 import pobieranie_danych as api_pilka
 import tenis
+import tenis_api
 import wyszukiwarka
 from dziennik import Dziennik
 from ustawienia import klucz as klucz_api
@@ -36,6 +37,12 @@ app = FastAPI(title="Analizy meczowe", description="Prognozy piłki nożnej i te
 _blokada = threading.Lock()
 _terminarz = {}
 _szukane_w_api = {}
+CACHE_NIEOBECNYCH_S = 7200
+CACHE_SKLADOW_S = 300
+_nieobecni = {}  # dzień: (czas pobrania, {(id meczu, id drużyny): [zawodnicy]})
+_sklady = {}
+_terminarz_tenis = {}
+_kursy_tenis = {}  # dzień: (czas pobrania, {id meczu: kursy})
 _kursy = {}  # (dzień, liga): (czas pobrania, {id meczu: kursy})
 # aktualizacja.py działa w tle, więc może poczekać na limit minutowy
 czekaj_na_limit = False
@@ -53,7 +60,7 @@ def _brak(_, e):
 
 @app.exception_handler(api_pilka.BladApi)
 def _blad_api(_, e):
-    return JSONResponse(status_code=502, content={"detail": f"API-Football: {e}"})
+    return JSONResponse(status_code=502, content={"detail": str(e) if str(e).startswith("API-Tennis") else f"API-Football: {e}"})
 
 
 @app.exception_handler(ValueError)
@@ -74,8 +81,18 @@ def _model(plik, zmieniono):
 
 
 @lru_cache(maxsize=1)
-def _elo(folder, stan):
-    return tenis.Elo.z_meczow(tenis.wczytaj_mecze(folder))
+def _elo(zrodlo, stan):
+    return tenis.Elo.z_meczow(tenis.wczytaj_najlepsze()[1])
+
+
+@lru_cache(maxsize=1)
+def _ocena_tenisa(zrodlo, stan):
+    test, wynik = tenis.mecze_testowe(tenis.wczytaj_najlepsze()[1]), {}
+    for tour, t in test.groupby("tour"):
+        trafnosc, log_loss = tenis.miary(t["p"])
+        wynik[tour] = {"mecze": len(t), "od": t["Date"].min().date().isoformat(), "trafnosc": float(trafnosc),
+                       "zapowiadana": float(t["p"].clip(lower=1 - t["p"]).mean()), "log_loss": float(log_loss)}
+    return wynik
 
 
 def pilka():
@@ -88,10 +105,18 @@ def pilka():
                 _historia(cechy.DB_NAME, os.stat(cechy.DB_NAME).st_mtime_ns))
 
 
-def elo():
+def stan_tenisa():
+    """Źródło danych i znacznik, który zmienia się razem z nimi."""
+    if tenis.zrodlo() == "api":
+        return "api", tenis_api.PLIK.stat().st_mtime_ns
     stan = tuple(sorted((str(p), p.stat().st_mtime_ns) for p in Path(tenis.FOLDER).glob("**/*") if p.is_file()))
+    return "pliki", stan
+
+
+def elo():
+    stan = stan_tenisa()
     with _blokada:
-        return _elo(tenis.FOLDER, stan)
+        return _elo(*stan)
 
 
 def dziennik():
@@ -118,6 +143,24 @@ def terminarz(dzien):
     return mecze
 
 
+def strony(sciezka, params, maks):
+    """Kolejne strony odpowiedzi. Błąd pierwszej zgłasza, a przy następnych oddaje to, co już ma."""
+    wynik, strona, stron = [], 1, 1
+    while strona <= min(stron, maks):
+        try:
+            odp = zapytaj_pilka(sciezka, {**params, **({"page": strona} if strona > 1 else {})}, pelna=True)
+        except api_pilka.StopApi:
+            raise
+        except api_pilka.BladApi:
+            if strona == 1:
+                raise
+            break
+        wynik += odp.get("response") or []
+        stron = (odp.get("paging") or {}).get("total") or 1
+        strona += 1
+    return wynik
+
+
 def pobierz_kursy(dzien):
     """Kursy nierozpoczętych meczów dnia: jedno zapytanie na ligę (czasem więcej), ważne godzinę."""
     for klucz in [k for k in _kursy if k[0] != dzien]:
@@ -128,20 +171,14 @@ def pobierz_kursy(dzien):
         zapis = _kursy.get((dzien, liga))
         if zapis and time.monotonic() - zapis[0] < CACHE_KURSOW_S:
             continue
-        znalezione, strona, stron = {}, 1, 1
-        while strona <= min(stron, MAKS_STRON_KURSOW):
-            params = {"league": liga, "season": sezon, "date": dzien.isoformat(), "timezone": str(STREFA),
-                      "bet": rynek.ZAKLAD_1X2, **({"page": strona} if strona > 1 else {})}
-            try:
-                odp = zapytaj_pilka("odds", params, pelna=True)
-            except api_pilka.StopApi:
-                raise
-            except api_pilka.BladApi:
-                break  # np. liga bez kursów w planie; pozostałe mogą się udać
-            znalezione.update(filter(lambda k: k[1], map(rynek.odczytaj, odp.get("response") or [])))
-            stron = (odp.get("paging") or {}).get("total") or 1
-            strona += 1
-        _kursy[dzien, liga] = (time.monotonic(), znalezione)
+        try:
+            odp = strony("odds", {"league": liga, "season": sezon, "date": dzien.isoformat(), "timezone": str(STREFA),
+                                  "bet": rynek.ZAKLAD_1X2}, MAKS_STRON_KURSOW)
+        except api_pilka.StopApi:
+            raise
+        except api_pilka.BladApi:
+            odp = []  # np. liga bez kursów w planie; pozostałe mogą się udać
+        _kursy[dzien, liga] = (time.monotonic(), dict(k for k in map(rynek.odczytaj, odp) if k[1]))
 
 
 def kursy_meczu(dzien, m, wpis):
@@ -293,7 +330,7 @@ def mecze_dnia(data: date | None = None):
         wpis = {"id": m["fixture"]["id"], "start": m["fixture"]["date"], "status": status,
                 "rozgrywki": m["league"]["name"], "dom": dom["name"], "gosc": gosc["name"],
                 "gole_dom": m["goals"]["home"], "gole_gosc": m["goals"]["away"],
-                "prognoza": None, "kursy": None, "rynek": None, "roznica": None, "uwagi": [], "w_dzienniku": str(m["fixture"]["id"]) in zapisane}
+                "prognoza": None, "kursy": None, "rynek": None, "roznica": None, "nieobecni": None, "uwagi": [], "w_dzienniku": str(m["fixture"]["id"]) in zapisane}
         if wpis["w_dzienniku"]:
             z = zapisane[str(wpis["id"])]
             wpis["prognoza"] = {"dom": z["p_a"], "remis": z["p_remis"], "gosc": z["p_b"]}
@@ -304,6 +341,10 @@ def mecze_dnia(data: date | None = None):
                 wpis["uwagi"] = uwagi_o_lidze(m["league"]["id"]) + p["ostrzezenia"]
             except cechy.ZaMaloDanych as e:
                 wpis["uwagi"] = [str(e)]
+        if dzien in _nieobecni:
+            lista = _nieobecni[dzien][1]
+            wpis["nieobecni"] = {"dom": lista.get((m["fixture"]["id"], dom["id"]), []),
+                                 "gosc": lista.get((m["fixture"]["id"], gosc["id"]), [])}
         wpis["kursy"] = kursy_meczu(dzien, m, zapisane.get(str(m["fixture"]["id"])))
         if wpis["kursy"]:
             wpis["rynek"] = rynek.bez_marzy(wpis["kursy"])
@@ -322,6 +363,43 @@ def odswiez_kursy(data: date | None = None):
     finally:  # przy wyczerpanym limicie zapisujemy przynajmniej to, co już mamy
         zapisane = zapisz_kursy_w_dzienniku(dzien)
     return {"mecze_z_kursami": sum(len(k) for (d, _), (_, k) in _kursy.items() if d == dzien), "w_dzienniku": zapisane}
+
+
+POWODY = {"Missing Fixture": "nie zagra", "Questionable": "niepewny"}
+
+
+@app.post("/pilka/nieobecni", tags=["Piłka"])
+def pobierz_nieobecnych(data: date | None = None):
+    """Kontuzje i zawieszenia na dany dzień: zwykle jedno zapytanie na wszystkie ligi."""
+    dzien = data or dzisiaj()
+    zapis = _nieobecni.get(dzien)
+    if not zapis or time.monotonic() - zapis[0] >= CACHE_NIEOBECNYCH_S:
+        lista = {}
+        for w in strony("injuries", {"date": dzien.isoformat(), "timezone": str(STREFA)}, 5):
+            z = w["player"]
+            # Słownik po numerze zawodnika: API potrafi powtórzyć ten sam wpis.
+            lista.setdefault((w["fixture"]["id"], w["team"]["id"]), {})[z.get("id") or z.get("name")] = {
+                "zawodnik": z.get("name") or "?", "status": POWODY.get(z.get("type"), z.get("type") or "?"),
+                "powod": z.get("reason") or ""}
+        _nieobecni.clear()
+        _nieobecni[dzien] = (time.monotonic(), {k: list(v.values()) for k, v in lista.items()})
+    return {"zawodnicy": sum(map(len, _nieobecni[dzien][1].values()))}
+
+
+@app.get("/pilka/sklady", tags=["Piłka"])
+def sklady(mecz_id: int):
+    """Oficjalne składy; pojawiają się dopiero krótko przed meczem."""
+    zapis = _sklady.get(mecz_id)
+    if zapis and time.monotonic() - zapis[0] < CACHE_SKLADOW_S:
+        return zapis[1]
+    zawodnicy = lambda lista: [{"nr": z["player"].get("number"), "zawodnik": z["player"].get("name") or "?",
+                                "pozycja": z["player"].get("pos") or ""} for z in lista or []]
+    wynik = [{"druzyna": d["team"]["name"], "ustawienie": d.get("formation"), "sklad": zawodnicy(d.get("startXI")),
+              "rezerwa": zawodnicy(d.get("substitutes"))}
+             for d in zapytaj_pilka("fixtures/lineups", {"fixture": mecz_id})]
+    if wynik:
+        _sklady[mecz_id] = (time.monotonic(), wynik)
+    return wynik
 
 
 def zapisz_kursy_w_dzienniku(dzien):
@@ -354,6 +432,125 @@ def prognoza_tenis(tour, nawierzchnia, a, b):
 @app.get("/tenis/prognoza", tags=["Tenis"])
 def tenis_prognoza(tour: Literal["ATP", "WTA"], nawierzchnia: str, a: str, b: str):
     return prognoza_tenis(tour, nawierzchnia, a, b)
+
+
+def zapytaj_tenis(metoda, **params):
+    return tenis_api.zapytaj(metoda, klucz_tenis(), czekaj_na_limit, **params)
+
+
+def klucz_tenis():
+    klucz = klucz_api("TENNIS_API_KEY")
+    if not klucz:
+        raise BrakKonfiguracji("Brak klucza API-Tennis. Dodaj go w Ustawieniach aplikacji "
+                               "albo w pliku .env jako TENNIS_API_KEY.")
+    return klucz
+
+
+def sprawdz_klucz_tenis():
+    typy = {str(t.get("event_type_key")) for t in zapytaj_tenis("get_events")}
+    return [tour for tour, numer in tenis_api.TYPY.items() if str(numer) in typy]
+
+
+def terminarz_tenis(dzien):
+    """[(tour, mecz)] z jednego dnia: jedno zapytanie na cykl, ważne 10 minut."""
+    zapis = _terminarz_tenis.get(dzien)
+    if zapis and time.monotonic() - zapis[0] < CACHE_S:
+        return zapis[1]
+    mecze = [(tour, m) for tour, numer in tenis_api.TYPY.items()
+             for m in zapytaj_tenis("get_fixtures", date_start=dzien.isoformat(), date_stop=dzien.isoformat(),
+                                    event_type_key=numer, timezone=str(STREFA))]
+    with tenis_api.baza() as c:
+        tenis_api.uzupelnij_nawierzchnie(c, sorted({(str(m["tournament_key"]), str(m.get("tournament_season") or ""))
+                                                    for _, m in mecze}), klucz_tenis(), dzisiaj())
+    _terminarz_tenis.clear()
+    _terminarz_tenis[dzien] = (time.monotonic(), mecze)
+    return mecze
+
+
+def start_tenis(m):
+    try:
+        return datetime.fromisoformat(f"{m['event_date']}T{m['event_time']}").replace(tzinfo=STREFA)
+    except (KeyError, ValueError):
+        return None  # godzina jeszcze nieustalona
+
+
+@app.get("/tenis/mecze", tags=["Tenis"])
+def mecze_dnia_tenis(data: date | None = None):
+    """Mecze ATP i WTA z prognozami. Po rozpoczęciu widać tylko prognozę zapisaną wcześniej."""
+    klucz_tenis()
+    dzien = data or dzisiaj()
+    if tenis.zrodlo() != "api":  # nazwiska w plikach są zapisane inaczej niż w API
+        raise BrakKonfiguracji("Najpierw pobierz historię tenisa: Ustawienia, „Aktualizuj dane i model”.")
+    terminarz_ = terminarz_tenis(dzien)
+    e, etykiety = elo(), tenis_api.nazwy()
+    with tenis_api.baza() as c:
+        nawierzchnie = {w["id"]: w["nawierzchnia"] for w in c.execute("SELECT * FROM turnieje")}
+    znane = {(k[0], k[1]) for k in e.mecze if k[1]}
+    zapisane = {w["zewn_id"]: w for w in dziennik().lista("tenis", limit=-1)}
+    teraz, wynik = datetime.now(STREFA), []
+    for tour, m in terminarz_:
+        numer, start = str(m["event_key"]), start_tenis(m)
+        a = etykiety.get((tour, str(m["first_player_key"])), m["event_first_player"])
+        b = etykiety.get((tour, str(m["second_player_key"])), m["event_second_player"])
+        naw, zapis = nawierzchnie.get(str(m["tournament_key"])), zapisane.get(numer)
+        przed = not tenis_api.status(m) and not m.get("event_winner") and (start is None or start > teraz)
+        wpis = {"id": numer, "start": start.isoformat() if start else None, "tour": tour, "turniej": m["tournament_name"],
+                "nawierzchnia": naw, "a": a, "b": b, "status": m.get("event_status") or "",
+                "wynik": m.get("event_final_result") if tenis_api.status(m) else None, "przed_meczem": przed,
+                "prognoza": None, "kursy": None, "rynek": None, "roznica": None, "uwagi": [], "w_dzienniku": bool(zapis)}
+        if zapis:
+            wpis["prognoza"] = {"a": zapis["p_a"], "b": zapis["p_b"]}
+        elif przed:
+            try:
+                p = tenis.prognozuj(e, tour, naw if (tour, naw) in znane else None, a, b)
+                wpis["prognoza"] = {"a": p["a"], "b": p["b"]}
+                wpis["uwagi"] = p["ostrzezenia"] + ([] if naw else ["Nieznana nawierzchnia, liczy się tylko siła ogólna."])
+            except ValueError as blad:
+                wpis["uwagi"] = [str(blad)]
+        if przed and start is None:
+            wpis["uwagi"].append("Brak godziny rozpoczęcia, więc prognozy jeszcze nie można zapisać.")
+        swieze = _kursy_tenis.get(dzien, (0, {}))[1].get(numer) if przed else None
+        z_dziennika = {"a": zapis["kurs_a"], "b": zapis["kurs_b"]} if zapis and zapis["kurs_a"] else None
+        reczne = z_dziennika and zapis["kursy_zrodlo"] != "api"
+        wpis["kursy"] = z_dziennika if reczne else swieze or z_dziennika
+        if wpis["kursy"]:
+            wpis["rynek"] = rynek.bez_marzy(wpis["kursy"])
+            if wpis["prognoza"]:
+                wpis["roznica"] = {k: wpis["prognoza"][k] - wpis["rynek"][k] for k in ("a", "b")}
+        wynik.append(wpis)
+    return sorted(wynik, key=lambda w: (w["start"] is None, w["start"] or "", w["turniej"]))
+
+
+@app.post("/tenis/kursy", tags=["Tenis"])
+def odswiez_kursy_tenis(data: date | None = None):
+    """Kursy dnia (jedno zapytanie na cykl, ważne godzinę); zapisuje je też przy prognozach z dziennika."""
+    dzien = data or dzisiaj()
+    zapis = _kursy_tenis.get(dzien)
+    if not zapis or time.monotonic() - zapis[0] >= CACHE_KURSOW_S:
+        znalezione = {}
+        for numer in tenis_api.TYPY.values():
+            odp = zapytaj_tenis("get_odds", date_start=dzien.isoformat(), date_stop=dzien.isoformat(), event_type_key=numer)
+            for mecz, rynki in odp.items() if isinstance(odp, dict) else ():
+                k = rynek.odczytaj_tenis(rynki)
+                if k:
+                    znalezione[str(mecz)] = k
+        _kursy_tenis.clear()
+        _kursy_tenis[dzien] = (time.monotonic(), znalezione)
+    kursy, d, ile = _kursy_tenis[dzien][1], dziennik(), 0
+    for w in d.lista("tenis", limit=-1):
+        k = kursy.get(w["zewn_id"])
+        if k and w["wynik"] is None:
+            try:
+                ile += d.ustaw_kursy(w["id"], k["a"], k["b"], zrodlo="api")["kursy_zrodlo"] == "api"
+            except ValueError:
+                pass  # mecz już się zaczął: zostają ostatnie kursy sprzed meczu
+    return {"mecze_z_kursami": len(kursy), "w_dzienniku": ile}
+
+
+@app.get("/tenis/ocena", tags=["Tenis"])
+def ocena_tenisa():
+    """Skuteczność na najnowszych 20% meczów, liczona tylko z wcześniejszych wyników."""
+    return _ocena_tenisa(*stan_tenisa())
 
 
 # --- Dziennik ---
@@ -427,6 +624,53 @@ def zapisz_dzien(data: date | None = None):
     except api_pilka.BladApi as e:  # prognozy są już zapisane, więc brak kursów to tylko uwaga
         blad = str(e)
     return {"zapisane": nowe, "pominiete": pominiete, "z_kursami": kursy, "blad_kursow": blad}
+
+
+@app.post("/dziennik/tenis/dzien", tags=["Dziennik"])
+def zapisz_dzien_tenis(data: date | None = None):
+    """Jak /dziennik/pilka/dzien, dla meczów ATP i WTA."""
+    d, nowe, pominiete = dziennik(), 0, 0
+    for m in mecze_dnia_tenis(data):
+        if m["w_dzienniku"]:
+            continue
+        if not m["prognoza"] or not m["start"]:
+            pominiete += 1
+            continue
+        try:
+            nowe += d.zapisz("tenis", m["id"], datetime.fromisoformat(m["start"]), m["a"], m["b"], m["prognoza"]["a"],
+                             None, m["prognoza"]["b"], f"{m['tour']} {m['turniej']}")[1]
+        except ValueError:
+            pominiete += 1
+    kursy, blad = 0, None
+    try:
+        kursy = odswiez_kursy_tenis(data)["w_dzienniku"]
+    except api_pilka.BladApi as e:
+        blad = str(e)
+    return {"zapisane": nowe, "pominiete": pominiete, "z_kursami": kursy, "blad_kursow": blad}
+
+
+@app.post("/dziennik/tenis/rozlicz", tags=["Dziennik"])
+def rozlicz_tenis():
+    """Wyniki zapisanych meczów. Krecz i walkower nie liczą się do skuteczności, tak jak w nauce modelu."""
+    d, dzis, ile = dziennik(), dzisiaj(), 0
+    wpisy = [w for w in d.do_rozliczenia("tenis") if w["zewn_id"].isdigit()]
+    tygodnie = set()
+    for w in wpisy:
+        start = datetime.fromisoformat(w["start"]).astimezone(STREFA).date()
+        # Deszcz przesuwa mecze, także na następny tydzień.
+        tygodnie |= {tenis_api.poniedzialek(start), tenis_api.poniedzialek(min(start + timedelta(days=3), dzis))}
+    if wpisy:
+        with tenis_api.baza() as c:
+            for od in sorted(tygodnie):
+                for tour in tenis_api.TYPY:
+                    tenis_api.pobierz_tydzien(c, tour, od, klucz_tenis(), dzis, czekaj_na_limit)
+            for w in wpisy:
+                m = c.execute("SELECT * FROM mecze WHERE id = ?", (w["zewn_id"],)).fetchone()
+                wynik = m and (m["wygral"] if m["status"] == "finished" else "anulowany")
+                if wynik:
+                    d.ustaw_wynik(w["id"], wynik)
+                    ile += 1
+    return {"rozliczone": ile, "nadal_oczekuja": len(wpisy) - ile}
 
 
 @app.post("/dziennik/pilka", tags=["Dziennik"], status_code=201)
