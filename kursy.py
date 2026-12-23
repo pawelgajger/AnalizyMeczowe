@@ -12,6 +12,21 @@ def bez_marzy(kursy):
     return {k: v / suma for k, v in odwrotne.items()}
 
 
+def odczytaj_tenis(rynki):
+    """Mediana kursów na zwycięzcę z API-Tennis: {"a": 1.5, "b": 2.6} albo None."""
+    strony = (rynki.get("Home/Away") if isinstance(rynki, dict) else None) or {}
+    dom, gosc = strony.get("Home") or {}, strony.get("Away") or {}
+    pary = []
+    for bukmacher in dom.keys() & gosc.keys():  # tylko z obu stron, inaczej marża byłaby fałszywa
+        try:
+            a, b = float(dom[bukmacher]), float(gosc[bukmacher])
+        except (TypeError, ValueError):
+            continue
+        if a > 1 and b > 1:
+            pary.append((a, b))
+    return {"a": round(median(p[0] for p in pary), 2), "b": round(median(p[1] for p in pary), 2)} if pary else None
+
+
 def odczytaj(mecz):
     """(id meczu, mediana kursów wszystkich bukmacherów) albo (id, None), gdy kursów brak."""
     zebrane = []

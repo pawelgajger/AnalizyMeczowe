@@ -37,6 +37,7 @@ def klient(tmp_path, monkeypatch):
         monkeypatch.setenv(k, "")
     monkeypatch.setattr(ustawienia, "PLIK_ENV", tmp_path / ".env")
     monkeypatch.setattr(pob.requests, "get", lambda *a, **k: pytest.fail("prawdziwe zapytanie do sieci"))
+    monkeypatch.setattr(pob.requests, "post", lambda *a, **k: pytest.fail("prawdziwe zapytanie do sieci"))
     Path("dane").mkdir()
     c = sqlite3.connect("dane/sports_data.db")
     pob.setup_database(c)
@@ -45,11 +46,12 @@ def klient(tmp_path, monkeypatch):
     Path("dane/model_pilka.joblib").write_bytes(b"x")
     pob._limit.clear()
     monkeypatch.setattr(backend.cechy, "wczytaj_model", lambda p: Model())
-    for f in (backend._model, backend._historia, backend._elo, backend._druzyny):
+    for f in (backend._model, backend._historia, backend._elo, backend._druzyny, backend._ocena_tenisa):
         f.cache_clear()
     backend._terminarz.clear()
     backend._szukane_w_api.clear()
-    backend._kursy.clear()
+    for pamiec in (backend._kursy, backend._nieobecni, backend._sklady, backend._terminarz_tenis, backend._kursy_tenis):
+        pamiec.clear()
     return TestClient(backend.app)
 
 
@@ -57,7 +59,7 @@ def klient(tmp_path, monkeypatch):
 def api(monkeypatch):
     """Podstawione API-Football; zwraca listę zapytań i odpowiedzi do ustawienia."""
     monkeypatch.setenv("FOOTBALL_API_KEY", "k")
-    stan = {"zapytania": [], "odp": [], "kursy": []}
+    stan = {"zapytania": [], "odp": [], "kursy": [], "kontuzje": [], "sklady": []}
 
     def zapytaj(sciezka, params, klucz, czekaj=True, rezerwa=True, pelna=False):
         assert czekaj is False or sciezka == "teams"
@@ -66,6 +68,10 @@ def api(monkeypatch):
             if isinstance(stan["kursy"], Exception):
                 raise stan["kursy"]
             return {"response": stan["kursy"], "paging": {"current": 1, "total": stan.get("stron", 1)}}
+        if sciezka == "injuries":
+            return {"response": stan["kontuzje"], "paging": {"current": 1, "total": 1}}
+        if sciezka == "fixtures/lineups":
+            return stan["sklady"]
         return stan["odp"]
     monkeypatch.setattr(pob, "zapytaj", zapytaj)
     return stan
@@ -249,3 +255,23 @@ def test_przebieg_podzial_na_ligi_i_stary_dziennik(tmp_path):
     p = d.przebieg("pilka")
     assert [x["mecze"] for x in p] == [10, 11, 12] and p[-1]["trafnosc"] == p[-1]["oczekiwana_trafnosc"] == 0.5
     assert [(r["rozgrywki"], r["mecze"], r["z_kursami"]) for r in d.wedlug_rozgrywek("pilka")] == [("X", 8, 0), ("Y", 4, 0)]
+
+
+def kontuzja(mecz_id, druzyna, zawodnik, typ="Missing Fixture"):
+    return {"player": {"id": zawodnik, "name": f"Z{zawodnik}", "type": typ, "reason": "Knee Injury"},
+            "team": {"id": druzyna}, "fixture": {"id": mecz_id}}
+
+
+def test_kontuzje_i_sklady(klient, api):
+    api["odp"] = [mecz(100, TERAZ + timedelta(minutes=30))]
+    api["kontuzje"] = [kontuzja(100, 1, 7), kontuzja(100, 1, 7), kontuzja(100, 2, 8, "Questionable"), kontuzja(999, 1, 9)]
+    assert klient.get("/pilka/mecze").json()[0]["nieobecni"] is None
+    klient.post("/pilka/nieobecni")
+    klient.post("/pilka/nieobecni")
+    assert [z[0] for z in api["zapytania"]] == ["fixtures", "injuries"]
+    n = klient.get("/pilka/mecze").json()[0]["nieobecni"]
+    assert [z["zawodnik"] for z in n["dom"]] == ["Z7"] and n["gosc"][0]["status"] == "niepewny"
+    assert klient.get("/pilka/sklady", params={"mecz_id": 100}).json() == []
+    api["sklady"] = [{"team": {"name": "Łódź"}, "formation": "4-4-2", "startXI": [{"player": {"name": "X", "number": 1, "pos": "G"}}]}]
+    s = klient.get("/pilka/sklady", params={"mecz_id": 100}).json()[0]
+    assert s["sklad"] == [{"nr": 1, "zawodnik": "X", "pozycja": "G"}] and s["rezerwa"] == []

@@ -1,6 +1,7 @@
 """Model tenisowy: Elo ogólne i osobne dla każdej nawierzchni.
 
-Dane: pliki roczne w układzie tennis-data.co.uk (.xlsx lub .csv) w folderze dane_tenis/.
+Dane: historia pobrana przez tenis_api.py albo pliki roczne w układzie
+tennis-data.co.uk (.xlsx lub .csv) w folderze dane_tenis/.
 
     python tenis.py ocena
     python tenis.py prognoza ATP Clay "Nazwisko A." "Nazwisko B."
@@ -16,6 +17,7 @@ FOLDER = "dane_tenis"
 ELO_START = 1500.0
 WAGA_NAWIERZCHNI = 0.5
 MIN_MECZOW = 10
+MIN_HISTORII = 2000
 DNI_NIEAKTUALNE = 60
 UDZIAL_TESTU = 0.2
 WYMAGANE = ["Date", "Surface", "Winner", "Loser"]
@@ -68,7 +70,7 @@ class Elo:
         return elo
 
     def dodaj(self, m):
-        for naw in (None, m.Surface):
+        for naw in {None, m.Surface}:  # bez znanej nawierzchni zmienia się tylko Elo ogólne
             w, p = (m.tour, naw, m.Winner), (m.tour, naw, m.Loser)
             oczekiwany = 1 / (1 + 10 ** ((self.elo[p] - self.elo[w]) / 400))
             for klucz, znak in ((w, 1), (p, -1)):
@@ -98,7 +100,7 @@ class Elo:
 def prognozuj(elo, tour, nawierzchnia, a, b, teraz=None):
     if a == b:
         raise ValueError("Wybierz dwóch różnych graczy.")
-    if nawierzchnia not in {k[1] for k in elo.mecze if k[0] == tour and k[1]}:
+    if nawierzchnia is not None and nawierzchnia not in {k[1] for k in elo.mecze if k[0] == tour and k[1]}:
         raise ValueError(f"Brak meczów {tour} na nawierzchni „{nawierzchnia}”.")
     for gracz in (a, b):
         if elo.ile(tour, gracz) < MIN_MECZOW:
@@ -135,12 +137,16 @@ def miary(p):
     return np.mean((p > 0.5) + 0.5 * (p == 0.5)), -np.mean(np.log(np.clip(p, 1e-6, 1)))
 
 
-def ocen(df):
+def mecze_testowe(df):
     df = df.assign(p=szanse_przed_meczem(df))
     test = df[df["Date"] >= df["Date"].iloc[int(len(df) * (1 - UDZIAL_TESTU))]].dropna(subset=["p"])
     if test.empty:
         raise ValueError("Za mało danych do oceny.")
-    wyniki = {}
+    return test
+
+
+def ocen(df):
+    test, wyniki = mecze_testowe(df), {}
     for tour, t in test.groupby("tour"):
         print(f"\n{tour}: {len(t)} meczów od {t['Date'].min():%Y-%m-%d}")
         wyniki[tour] = {"Model": miary(t["p"])}
@@ -159,6 +165,19 @@ def ocen(df):
     return wyniki
 
 
+def wczytaj_najlepsze():
+    """(źródło, mecze): pobrana historia, a gdy jest jej mało, pliki z dane_tenis/."""
+    import tenis_api
+    return ("api", tenis_api.wczytaj_mecze()) if zrodlo() == "api" else ("pliki", wczytaj_mecze())
+
+
+def zrodlo():
+    import tenis_api
+    n = tenis_api.ile_meczow()
+    sa_pliki = any(p.suffix.lower() in (".xlsx", ".csv") for p in Path(FOLDER).glob("**/*"))
+    return "api" if n >= MIN_HISTORII or (n and not sa_pliki) else "pliki"
+
+
 def main():
     parser = argparse.ArgumentParser(description="Model tenisowy Elo")
     komendy = parser.add_subparsers(dest="komenda", required=True)
@@ -170,7 +189,7 @@ def main():
     p.add_argument("gracz_b")
     a = parser.parse_args()
     try:
-        df = wczytaj_mecze()
+        _, df = wczytaj_najlepsze()
         if a.komenda == "ocena":
             ocen(df)
             return

@@ -53,13 +53,15 @@ class Dziennik:
                 return dict(istnieje), False
             # Ten sam mecz mógł trafić do dziennika inną drogą: ręcznie albo z terminarza API.
             podobny = next((w for w in c.execute(
-                "SELECT * FROM prognozy WHERE sport = ? AND strona_a = ? AND strona_b = ?", (sport, strona_a, strona_b))
+                """SELECT * FROM prognozy WHERE sport = ? AND ((strona_a = ? AND strona_b = ?)
+                   OR (sport = 'tenis' AND strona_a = ? AND strona_b = ?))""", (sport, strona_a, strona_b, strona_b, strona_a))
                 if abs(datetime.fromisoformat(w["start"]) - start) <= timedelta(hours=36)
                 and w["zewn_id"].startswith("reczny:") != str(zewn_id).startswith("reczny:")), None)
             if podobny:
                 # Numer z API pozwoli rozliczyć mecz automatycznie. Prognoza zostaje pierwsza,
                 # o ile naprawdę powstała przed prawdziwą godziną rozpoczęcia.
-                if podobny["zewn_id"].startswith("reczny:") and datetime.fromisoformat(podobny["zapisano"]) < start:
+                # Przy odwrotnej kolejności tenisistów numer zapisałby wynik drugiemu graczowi.
+                if podobny["zewn_id"].startswith("reczny:") and podobny["strona_a"] == strona_a and datetime.fromisoformat(podobny["zapisano"]) < start:
                     c.execute("UPDATE prognozy SET zewn_id = ?, start = ?, rozgrywki = ? WHERE id = ?",
                               (str(zewn_id), start.isoformat(), rozgrywki, podobny["id"]))
                 return dict(c.execute("SELECT * FROM prognozy WHERE id = ?", (podobny["id"],)).fetchone()), False
