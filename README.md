@@ -48,6 +48,18 @@ A football match prediction and analysis tool combining a **logistic regression*
 
 Run the tests with `python -m pytest tests`.
 
+## Tennis (work in progress)
+
+`tenis.py` rates ATP and WTA players with overall and per-surface Elo. It has only been tested on synthetic data so far.
+Put yearly result files in the tennis-data.co.uk layout (`.xlsx` or `.csv`) into `dane_tenis/`, then:
+
+```bash
+python tenis.py ocena
+python tenis.py prognoza ATP Clay "Player A." "Player B."
+```
+
+`ocena` tests the model on the newest 20% of matches and compares it with rankings and bookmaker odds.
+
 ## Limitations
 
 - A prediction needs at least 5 matches of each team in the database; otherwise the app refuses instead of guessing.
@@ -63,5 +75,6 @@ Run the tests with `python -m pytest tests`.
 | `analiza_model.py` | Model evaluation & training |
 | `pobieranie_danych.py` | Fetches historical match data into SQLite |
 | `przewidywanie.py` | Prediction logic & Gemini commentary |
+| `tenis.py` | Tennis Elo model, evaluation & predictions |
 | `szukaj_ligi.py` | Helper script to look up API-Football league IDs |
 | `.env.example` | Template for required environment variables |

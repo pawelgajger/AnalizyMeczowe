@@ -16,3 +16,6 @@ env/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Pliki z wynikami tenisa (pobierane osobno)
+dane_tenis/
