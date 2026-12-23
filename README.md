@@ -7,7 +7,7 @@ A football match prediction and analysis tool combining a **logistic regression*
 - **Data Pipeline (`pobieranie_danych.py`, `szukaj_ligi.py`)** — fetches league & match statistics from API-Football (`v3.football.api-sports.io`) and stores them in a local SQLite database (`sports_data.db`).
 - **ML Training (`analiza_model.py`)** — tests the model on the newest 20% of matches (trained only on older ones), prints accuracy, log loss and calibration, then trains on all matches and saves `model_pilka.joblib`. The old file is kept if the new model does not beat the baseline.
 - **Match Prediction (`przewidywanie.py`)** — computes match outcome probabilities and generates AI-assisted match analysis using Google Gemini.
-- **Web Dashboard (`app.py`)** — Streamlit interface with team search (`streamlit-searchbox`) for interactive predictions.
+- **Web Dashboard (`app.py`)** — Streamlit app with single-match analysis, matches of the day, tennis and the prediction journal. It uses `backend.py` directly, so the API server is not needed.
 
 ## Tech Stack
 

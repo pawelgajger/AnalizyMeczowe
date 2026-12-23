@@ -1,135 +1,288 @@
+"""Aplikacja: streamlit run app.py
+
+Korzysta bezpośrednio z funkcji backend.py, więc serwera API nie trzeba uruchamiać.
+"""
 import os
-import requests
-from dotenv import load_dotenv
+from datetime import datetime, time, timedelta
+
 import google.generativeai as genai
 import streamlit as st
 from streamlit_searchbox import st_searchbox
 
-from cechy import DB_NAME, MODEL_FILENAME, Historia, liczba, prognozuj, wczytaj_mecze, wczytaj_model
+import backend
+from cechy import liczba
+from pobieranie_danych import BladApi
 
-# --- Konfiguracja strony Streamlit ---
-st.set_page_config(page_title="⚽ AI Football Predictor", layout="wide")
+st.set_page_config(page_title="⚽🎾 Analizy meczowe", layout="wide")
 
-# Wczytanie kluczy
-load_dotenv()
-API_KEY = os.environ.get("FOOTBALL_API_KEY")
+BLEDY = (backend.BrakKonfiguracji, BladApi, FileNotFoundError, ValueError)
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-
-API_HOST = "v3.football.api-sports.io"
-headers = {'x-rapidapi-host': API_HOST, 'x-rapidapi-key': API_KEY}
-
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
-    ai_model = genai.GenerativeModel('gemini-2.5-flash')
+    ai_model = genai.GenerativeModel("gemini-2.5-flash")
 else:
     ai_model = None
 
-# --- Wczytywanie modelu i danych ---
-# Czas modyfikacji pliku jest kluczem cache: po pobraniu danych lub treningu
-# aplikacja sama wczyta nową wersję.
-@st.cache_resource(max_entries=1)
-def load_model(zmieniono):
-    return wczytaj_model()
 
-@st.cache_resource(max_entries=1)
-def load_historia(zmieniono):
-    return Historia.z_meczow(wczytaj_mecze())
+def procent(p):
+    return "–" if p is None else f"{p * 100:.1f}%"
 
-# --- NOWA FUNKCJA WYSZUKIWANIA DLA DROPDOWNA ---
-def search_teams_api(searchterm: str):
-    """Funkcja wywoływana dynamicznie podczas wpisywania tekstu."""
-    if not searchterm or len(searchterm) < 3:
-        return [] # Zwraca pustą listę, dopóki nie ma min. 3 liter
-    
-    url = f"https://{API_HOST}/teams"
-    params = {'search': searchterm}
+
+def czas(tekst):
+    return datetime.fromisoformat(tekst).astimezone(backend.STREFA).strftime("%d.%m.%Y %H:%M")
+
+
+def formularz_zapisu(klucz, zapisz):
+    """Zapis prognozy w dzienniku; zapisz(start, rozgrywki) wykonuje właściwą pracę."""
+    with st.expander("📒 Zapisz prognozę w dzienniku"), st.form(f"zapis_{klucz}"):
+        k1, k2, k3 = st.columns(3)
+        dzien = k1.date_input("Data meczu", value=backend.dzisiaj() + timedelta(days=1), format="DD.MM.YYYY")
+        godzina = k2.time_input("Godzina", value=time(20, 0))
+        rozgrywki = k3.text_input("Rozgrywki (opcjonalnie)")
+        if st.form_submit_button("Zapisz"):
+            try:
+                wpis = zapisz(datetime.combine(dzien, godzina, tzinfo=backend.STREFA), rozgrywki or None)
+                st.success(f"W dzienniku: {wpis['strona_a']} – {wpis['strona_b']}, {czas(wpis['start'])}.")
+            except BLEDY as e:
+                st.error(str(e))
+
+
+# --- Pojedynczy mecz piłkarski ---
+
+def szukaj_druzyn(tekst):
+    st.session_state.pop("blad_szukania", None)
+    if not tekst or len(tekst) < 3:
+        return []
     try:
-        response = requests.get(url, headers=headers, params=params, timeout=15)
-        response.raise_for_status()
-        data = response.json()
-        teams = data.get('response', [])
-        
-        # Oczekiwany format przez st_searchbox: [(etykieta_do_wyswietlenia, wartosc_do_zwrocenia), ...]
-        return [
-            (f"{t['team']['name']} ({t['team']['country']})", (t['team']['id'], t['team']['name'])) 
-            for t in teams
-        ]
-    except Exception as e:
-        print(f"Błąd wyszukiwania: {e}")
+        return [(d["nazwa"], (d["id"], d["nazwa"])) for d in backend.druzyny(tekst)]
+    except BLEDY as e:
+        st.session_state["blad_szukania"] = str(e)
         return []
 
-# --- GUI Streamlit ---
-st.title("⚽ AI Football Predictor & Analyst")
-st.markdown("Zacznij wpisywać nazwę drużyny (minimum 3 litery), a po chwili pojawi się lista podpowiedzi.")
 
-try:
-    model = load_model(os.path.getmtime(MODEL_FILENAME))
-    historia = load_historia(os.path.getmtime(DB_NAME))
-except Exception as e:
-    st.error(f"Błąd ładowania modeli lub bazy danych: {e}")
-    st.stop()
+def komentarz_ai(dom, gosc, w):
+    fd, fg, h = w["forma_dom"], w["forma_gosc"], w["h2h"]
+    prompt = (
+        f"Jako ekspert piłkarski przeanalizuj mecz {dom} vs {gosc}. Szanse z mojego modelu: "
+        f"wygrywa {dom} ({procent(w['dom'])}), remis ({procent(w['remis'])}), wygrywa {gosc} ({procent(w['gosc'])}). "
+        f"Elo: {w['elo_dom']:.0f} vs {w['elo_gosc']:.0f}. "
+        f"Śr. gole {dom}: {liczba_lub_brak(fd['goals_scored'])}, xG: {liczba_lub_brak(fd['xg'])}. "
+        f"Śr. gole {gosc}: {liczba_lub_brak(fg['goals_scored'])}, xG: {liczba_lub_brak(fg['xg'])}. "
+        f"H2H u gospodarza (wygrane-remisy-porażki {dom}): {h['wygrane_dom']}-{h['remisy']}-{h['wygrane_gosc']}. "
+        "Krótki komentarz analityczny. Nie wymyślaj dodatkowych statystyk.")
+    try:
+        return ai_model.generate_content(prompt).text
+    except Exception as e:
+        return f"Komentarz AI niedostępny: {e}"
 
-# Zastąpienie st.text_input nowymi, inteligentnymi polami wyszukiwania
-col1, col2 = st.columns(2)
-with col1:
-    st.markdown("**GOSPODARZ**")
-    home_team_data = st_searchbox(
-        search_teams_api,
-        key="home_search",
-        placeholder="Wpisz np. Real..."
-    )
 
-with col2:
-    st.markdown("**GOŚĆ**")
-    away_team_data = st_searchbox(
-        search_teams_api,
-        key="away_search",
-        placeholder="Wpisz np. Barcelona..."
-    )
+def liczba_lub_brak(x):
+    return "brak danych" if x is None else liczba(x)
 
-if st.button("Analizuj Mecz 🚀", use_container_width=True):
-    if not home_team_data or not away_team_data:
-        st.warning("Wybierz poprawnie obie drużyny z rozwijanej listy podpowiedzi!")
-    else:
-        # Rozpakowanie tupli zwróconej przez st_searchbox (id, name)
-        home_id, home_name = home_team_data
-        away_id, away_name = away_team_data
 
-        with st.spinner('Przetwarzanie danych historycznych i analizowanie...'):
+def strona_mecz():
+    st.caption("Wpisz co najmniej 3 litery nazwy drużyny i wybierz ją z listy.")
+    k1, k2 = st.columns(2)
+    with k1:
+        st.markdown("**GOSPODARZ**")
+        dom = st_searchbox(szukaj_druzyn, key="home_search", placeholder="Wpisz np. Real...")
+    with k2:
+        st.markdown("**GOŚĆ**")
+        gosc = st_searchbox(szukaj_druzyn, key="away_search", placeholder="Wpisz np. Barcelona...")
+    if "blad_szukania" in st.session_state:
+        st.warning(f"Wyszukiwanie drużyn: {st.session_state['blad_szukania']}")
+
+    if st.button("Analizuj mecz 🚀", width="stretch"):
+        st.session_state.pop("analiza", None)
+        if not dom or not gosc:
+            st.warning("Wybierz obie drużyny z listy podpowiedzi.")
+        else:
             try:
-                w = prognozuj(model, historia, home_id, away_id, home_name, away_name)
-            except ValueError as e:
+                with st.spinner("Analizuję..."):
+                    w = backend.prognoza_pilka(dom[0], gosc[0], dom[1], gosc[1])
+                    st.session_state["analiza"] = (dom, gosc, w, komentarz_ai(dom[1], gosc[1], w) if ai_model else None)
+            except BLEDY as e:
                 st.warning(str(e))
-                st.stop()
 
-            # --- WYŚWIETLANIE WYNIKÓW ---
-            st.divider()
-            st.subheader(f"🏟️ {home_name} vs {away_name}")
-            for ostrzezenie in w["ostrzezenia"]:
-                st.warning(ostrzezenie)
+    if "analiza" not in st.session_state:
+        return
+    (dom_id, dom), (gosc_id, gosc), w, komentarz = st.session_state["analiza"]
+    st.divider()
+    st.subheader(f"🏟️ {dom} – {gosc}")
+    for o in w["ostrzezenia"]:
+        st.warning(o)
+    k1, k2, k3 = st.columns(3)
+    k1.metric(f"Wygrana {dom}", procent(w["dom"]))
+    k2.metric("Remis", procent(w["remis"]))
+    k3.metric(f"Wygrana {gosc}", procent(w["gosc"]))
+    fd, fg = w["forma_dom"], w["forma_gosc"]
+    st.caption(f"Elo: {w['elo_dom']:.0f} – {w['elo_gosc']:.0f} · "
+               f"śr. gole (5 meczów): {liczba_lub_brak(fd['goals_scored'])} – {liczba_lub_brak(fg['goals_scored'])} · "
+               f"śr. xG: {liczba_lub_brak(fd['xg'])} – {liczba_lub_brak(fg['xg'])}")
+    if komentarz:
+        st.markdown("### 🤖 Komentarz AI (Gemini)")
+        st.info(komentarz)
+    else:
+        st.caption("Komentarz AI jest wyłączony: brak GEMINI_API_KEY w pliku .env.")
+    formularz_zapisu("pilka", lambda start, rozgrywki: backend.zapisz_pilke(backend.NowaPilka(
+        dom_id=dom_id, gosc_id=gosc_id, dom=dom, gosc=gosc, start=start, rozgrywki=rozgrywki)))
 
-            st.markdown("### 📊 Predykcja modelu")
-            col_p1, col_p2, col_p3 = st.columns(3)
-            col_p1.metric(f"Wygrana {home_name}", f"{w['dom']*100:.1f}%")
-            col_p2.metric("Remis", f"{w['remis']*100:.1f}%")
-            col_p3.metric(f"Wygrana {away_name}", f"{w['gosc']*100:.1f}%")
 
-            st.progress(w["dom"], text=f"Szansa {home_name}")
+# --- Mecze dnia ---
 
-            fd, fg = w["forma_dom"], w["forma_gosc"]
-            _, h2h_home, h2h_draw, h2h_away = w["h2h"]
-            st.caption(f"Elo: {w['elo_dom']:.0f} – {w['elo_gosc']:.0f} · "
-                       f"śr. gole (5 meczów): {liczba(fd['goals_scored'])} – {liczba(fg['goals_scored'])} · "
-                       f"śr. xG: {liczba(fd['xg'])} – {liczba(fg['xg'])}")
+def strona_mecze_dnia():
+    k1, k2, k3 = st.columns([2, 1, 1], vertical_alignment="bottom")
+    dzien = k1.date_input("Dzień", value=backend.dzisiaj(), format="DD.MM.YYYY")
+    pokaz = k2.button("Pokaż mecze", width="stretch")
+    zapisz = k3.button("Zapisz prognozy dnia", width="stretch")
+    # API pytamy tylko po kliknięciu, żeby nie zużywać dziennego limitu.
+    if pokaz or zapisz:
+        st.session_state.pop("mecze_dnia", None)
+        try:
+            with st.spinner("Pobieram terminarz..."):
+                if zapisz:
+                    z = backend.zapisz_dzien(dzien)
+                    st.success(f"Zapisane w dzienniku: {z['zapisane']}, pominięte: {z['pominiete']} "
+                               "(mecz już trwa albo brakuje danych).")
+                st.session_state["mecze_dnia"] = (dzien, backend.mecze_dnia(dzien))
+        except BLEDY as e:
+            st.error(str(e))
 
-            st.markdown("### 🤖 Komentarz Eksperta AI (Gemini)")
-            if ai_model:
-                prompt = f"Jako ekspert piłkarski przeanalizuj mecz {home_name} vs {away_name}. Szanse z mojego modelu: Wygrywa {home_name} ({w['dom']*100:.1f}%), Remis ({w['remis']*100:.1f}%), Wygrywa {away_name} ({w['gosc']*100:.1f}%). Elo: {w['elo_dom']:.0f} vs {w['elo_gosc']:.0f}. Śr gole {home_name}: {liczba(fd['goals_scored'])}, xG: {liczba(fd['xg'])}. Śr gole {away_name}: {liczba(fg['goals_scored'])}, xG: {liczba(fg['xg'])}. H2H (wygrane-remisy-porażki {home_name}): {h2h_home}-{h2h_draw}-{h2h_away}. Krótki komentarz analityczny. Nie wymyślaj dodatkowych statystyk."
-                try:
-                    st.info(ai_model.generate_content(prompt).text)
-                except Exception as e:
-                    st.warning(f"Komentarz AI niedostępny: {e}")
-            else:
-                st.warning("Brak klucza Gemini API w .env")
+    zapisany = st.session_state.get("mecze_dnia")
+    if not zapisany or zapisany[0] != dzien:
+        st.info("Wybierz dzień i kliknij „Pokaż mecze”. Zobaczysz mecze z obserwowanych lig.")
+        return
+    mecze = zapisany[1]
+    if not mecze:
+        st.info("Brak meczów z obserwowanych lig w tym dniu.")
+        return
+    wiersze = []
+    for m in mecze:
+        p = m["prognoza"] or {"dom": None, "remis": None, "gosc": None}
+        wiersze.append({
+            "Start": czas(m["start"]), "Rozgrywki": m["rozgrywki"], "Mecz": f"{m['dom']} – {m['gosc']}",
+            "1": procent(p["dom"]), "X": procent(p["remis"]), "2": procent(p["gosc"]),
+            "Wynik": "" if m["gole_dom"] is None else f"{m['gole_dom']}:{m['gole_gosc']} ({m['status']})",
+            "Dziennik": "✅" if m["w_dzienniku"] else "", "Uwagi": " ".join(m["uwagi"])})
+    st.dataframe(wiersze, hide_index=True, width="stretch")
+    st.caption("Po rozpoczęciu meczu widać tylko prognozę zapisaną wcześniej w dzienniku.")
 
-# uruchomienie skryptu -> streamlit run app.py
+
+# --- Tenis ---
+
+def strona_tenis():
+    try:
+        elo = backend.elo()
+    except BLEDY as e:
+        st.info(f"Tenis czeka na dane. {e}. Wymagany układ plików opisuje README.")
+        return
+    k1, k2 = st.columns(2)
+    tour = k1.selectbox("Cykl", sorted({t for t, _ in elo.ostatni_mecz}))
+    nawierzchnia = k2.selectbox("Nawierzchnia", sorted({n for t, n, _ in elo.mecze if t == tour and n}))
+    gracze = sorted(g for t, g in elo.ostatni_mecz if t == tour)
+    k1, k2 = st.columns(2)
+    a = k1.selectbox("Pierwszy gracz", gracze, index=None, placeholder="Wybierz lub wpisz")
+    b = k2.selectbox("Drugi gracz", gracze, index=None, placeholder="Wybierz lub wpisz")
+    if not a or not b:
+        return
+    try:
+        w = backend.prognoza_tenis(tour, nawierzchnia, a, b)
+    except BLEDY as e:
+        st.warning(str(e))
+        return
+    for o in w["ostrzezenia"]:
+        st.warning(o)
+    k1, k2, k3 = st.columns(3)
+    k1.metric(f"Wygrana {a}", procent(w["a"]))
+    k2.metric(f"Wygrana {b}", procent(w["b"]))
+    k3.metric("Bilans spotkań", f"{w['h2h']['a']}–{w['h2h']['b']}")
+    formularz_zapisu("tenis", lambda start, rozgrywki: backend.zapisz_tenis(backend.NowyTenis(
+        tour=tour, nawierzchnia=nawierzchnia, a=a, b=b, start=start, rozgrywki=rozgrywki)))
+
+
+# --- Dziennik ---
+
+def pokaz_podsumowanie(p):
+    st.markdown(f"**{'⚽ Piłka' if p['sport'] == 'pilka' else '🎾 Tenis'}**")
+    m = p["model"]
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Rozliczone / zapisane", f"{m['mecze'] if m else 0} / {p['zapisane']}")
+    k2.metric("Trafność", procent(m and m["trafnosc"]))
+    k3.metric("Zapowiadana trafność", procent(m and m["oczekiwana_trafnosc"]),
+              help="Przy wiarygodnych procentach obie trafności są z czasem podobne.")
+    por = p["porownanie_z_kursami"]
+    if por:
+        model, rynek = por["model"], por["bukmacherzy"]
+        st.caption(f"Mecze z kursami: {model['mecze']}. Log loss (mniej = lepiej): "
+                   f"model {model['log_loss']:.3f}, bukmacherzy {rynek['log_loss']:.3f}.")
+
+
+def edycja_wpisu(wpisy):
+    otwarte = {w["id"]: w for w in wpisy if w["wynik"] is None}
+    if not otwarte:
+        return
+    st.markdown("#### Uzupełnij wpis")
+    w = otwarte[st.selectbox("Mecz", list(otwarte), format_func=lambda i: (
+        f"{czas(otwarte[i]['start'])} · {otwarte[i]['strona_a']} – {otwarte[i]['strona_b']}"))]
+    remis = w["p_remis"] is not None
+    przed = datetime.fromisoformat(w["start"]) > datetime.now(backend.STREFA)
+    if przed:
+        with st.form(f"kursy_{w['id']}"):
+            kolumny = st.columns(3 if remis else 2)
+            ka = kolumny[0].number_input(f"Kurs: {w['strona_a']}", min_value=1.01, value=w["kurs_a"] or 2.0)
+            kx = kolumny[1].number_input("Kurs: remis", min_value=1.01, value=w["kurs_remis"] or 3.0) if remis else None
+            kb = kolumny[-1].number_input(f"Kurs: {w['strona_b']}", min_value=1.01, value=w["kurs_b"] or 2.0)
+            if st.form_submit_button("Zapisz kursy"):
+                wykonaj(lambda: backend.dziennik().ustaw_kursy(w["id"], ka, kb, kx))
+    with st.form(f"wynik_{w['id']}"):
+        opcje = {"anulowany": "Mecz odwołany"}
+        if not przed:
+            opcje = {"a": f"Wygrana {w['strona_a']}", **({"remis": "Remis"} if remis else {}),
+                     "b": f"Wygrana {w['strona_b']}", **opcje}
+        wynik = st.radio("Wynik" + (" po 90 minutach" if remis else ""), list(opcje), format_func=opcje.get, horizontal=True)
+        if st.form_submit_button("Zapisz wynik"):
+            wykonaj(lambda: backend.dziennik().ustaw_wynik(w["id"], wynik))
+
+
+def wykonaj(akcja):
+    try:
+        akcja()
+    except BLEDY as e:
+        st.error(str(e))
+    else:
+        st.rerun()
+
+
+def strona_dziennik():
+    if st.button("Pobierz wyniki meczów piłkarskich"):
+        try:
+            r = backend.rozlicz()
+            st.success(f"Rozliczone: {r['rozliczone']}, nadal czekają: {r['nadal_oczekuja']}.")
+        except BLEDY as e:
+            st.error(str(e))
+    d = backend.dziennik()
+    wpisy = d.lista(limit=1000)
+    if not wpisy:
+        st.info("Dziennik jest pusty. Zapisz pierwszą prognozę na stronie meczu albo w meczach dnia.")
+        return
+    for kolumna, sport in zip(st.columns(2), ("pilka", "tenis")):
+        with kolumna:
+            pokaz_podsumowanie(d.podsumowanie(sport))
+    nazwy = {None: "czeka", "remis": "remis", "anulowany": "odwołany"}
+    st.dataframe([{
+        "Start": czas(w["start"]), "Sport": "⚽" if w["sport"] == "pilka" else "🎾", "Rozgrywki": w["rozgrywki"] or "",
+        "Mecz": f"{w['strona_a']} – {w['strona_b']}",
+        "1": procent(w["p_a"]), "X": procent(w["p_remis"]), "2": procent(w["p_b"]),
+        "Kursy": " / ".join(f"{k:.2f}" for k in (w["kurs_a"], w["kurs_remis"], w["kurs_b"]) if k),
+        "Wynik": nazwy.get(w["wynik"]) or w[f"strona_{w['wynik']}"],
+    } for w in wpisy], hide_index=True, width="stretch")
+    edycja_wpisu(wpisy)
+
+
+STRONY = {"⚽ Mecz": strona_mecz, "📅 Mecze dnia": strona_mecze_dnia,
+          "🎾 Tenis": strona_tenis, "📒 Dziennik": strona_dziennik}
+
+st.title("Analizy meczowe")
+# Zwykłe zakładki uruchamiałyby kod wszystkich stron naraz.
+strona = st.segmented_control("Strona", list(STRONY), default="⚽ Mecz", label_visibility="collapsed")
+STRONY[strona or "⚽ Mecz"]()

@@ -1,0 +1,78 @@
+import sqlite3
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+from streamlit.testing.v1 import AppTest
+
+from test_backend import TERAZ, api, klient, mecz  # noqa: F401  (fixtures)
+
+APP = str(Path(__file__).resolve().parents[1] / "app.py")
+
+
+@pytest.fixture
+def app(klient, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    import streamlit_searchbox
+    monkeypatch.setattr(streamlit_searchbox, "st_searchbox",
+                        lambda f, key, **k: (1, "Łódź") if key == "home_search" else (2, "Beta"))
+    return AppTest.from_file(APP, default_timeout=30).run()
+
+
+def strona(app, nazwa):
+    app.segmented_control[0].set_value(nazwa).run()
+    assert not app.exception
+    return app
+
+
+def klik(app, napis):
+    next(b for b in app.button if b.label == napis).click().run()
+    assert not app.exception
+    return app
+
+
+def test_wszystkie_strony_dzialaja_bez_kluczy(app):
+    assert not app.exception
+    strona(app, "📅 Mecze dnia")
+    assert "FOOTBALL_API_KEY" in klik(app, "Pokaż mecze").error[0].value
+    assert "czeka na dane" in strona(app, "🎾 Tenis").info[0].value
+    assert "pusty" in strona(app, "📒 Dziennik").info[0].value
+
+
+def test_analiza_zapis_kursy_i_wynik(app):
+    klik(app, "Analizuj mecz 🚀")
+    assert [m.value for m in app.metric] == ["50.0%", "30.0%", "20.0%"]
+    assert "W dzienniku" in klik(app, "Zapisz").success[0].value  # analiza nie znika po zapisie
+    strona(app, "📒 Dziennik")
+    klik(app, "Zapisz kursy")
+    assert app.dataframe[0].value["Kursy"][0] == "2.00 / 3.00 / 2.00"
+    with sqlite3.connect("dziennik.db") as c:  # upływ czasu
+        c.execute("UPDATE prognozy SET start = ?", ((TERAZ - timedelta(hours=3)).isoformat(),))
+    c.close()
+    app.run()
+    klik(app, "Zapisz wynik")  # domyślnie wygrana gospodarza
+    assert app.dataframe[0].value["Wynik"][0] == "Łódź"
+    assert "100.0%" in [m.value for m in app.metric]
+
+
+def test_mecze_dnia_pytaja_api_tylko_po_kliknieciu(app, api):
+    api["odp"] = [mecz(100, TERAZ + timedelta(minutes=5)), mecz(101, TERAZ - timedelta(hours=1), "1H", (1, 0))]
+    strona(app, "📅 Mecze dnia")
+    assert api["zapytania"] == []
+    klik(app, "Zapisz prognozy dnia")
+    t = app.dataframe[0].value.set_index("Wynik")
+    assert t.loc[""][["1", "Dziennik"]].tolist() == ["50.0%", "✅"]
+    assert t.loc["1:0 (1H)"]["1"] == "–"
+    app.run()
+    assert len(api["zapytania"]) == 1
+
+
+def test_tenis(app):
+    from test_tenis import dane
+    Path("dane_tenis").mkdir()
+    dane(1500).to_csv("dane_tenis/a.csv", index=False)
+    strona(app, "🎾 Tenis")
+    app.selectbox[2].set_value("A0")
+    app.selectbox[3].set_value("A1").run()
+    assert not app.exception and len(app.metric) == 3
+    assert "A0 – A1" in klik(app, "Zapisz").success[0].value
