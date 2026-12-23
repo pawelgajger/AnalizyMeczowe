@@ -53,7 +53,7 @@ def test_wyszukiwarka(tekst, oczekiwane):
 
 def usun_nazwy():
     import sqlite3
-    with sqlite3.connect("sports_data.db") as c:
+    with sqlite3.connect("dane/sports_data.db") as c:
         c.execute("DELETE FROM teams")
     c.close()
 

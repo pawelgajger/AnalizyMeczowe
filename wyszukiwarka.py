@@ -38,7 +38,7 @@ def wczytaj_druzyny(plik):
             nazwy = {}  # baza sprzed dodania tabeli teams
     finally:
         conn.close()
-    wynik = [{"id": i, "nazwa": nazwy[i], "liga": NAZWY_LIG.get(max(l, key=l.get), ""), "mecze": sum(l.values()),
+    wynik = [{"id": i, "nazwa": nazwy[i], "liga": NAZWY_LIG.get(max(l, key=l.get), ""), "liga_id": max(l, key=l.get), "mecze": sum(l.values()),
               "prognoza": sum(l.values()) >= N_MATCHES_FORM, "_szukana": uprosc(nazwy[i])}
              for i, l in ligi.items() if i in nazwy]
     return wynik, len(ligi) - len(wynik)
@@ -71,7 +71,7 @@ def szukaj(druzyny, tekst, limit=20):
     if any(t[0] < 4 for t in trafienia):  # przybliżone wyniki tylko wtedy, gdy nie ma dokładnych
         trafienia = [t for t in trafienia if t[0] < 4]
     trafienia.sort(key=lambda t: t[:3])
-    return [{k: v for k, v in t[3].items() if k != "_szukana"} for t in trafienia[:limit]]
+    return [{k: v for k, v in t[3].items() if k not in ("_szukana", "liga_id")} for t in trafienia[:limit]]
 
 
 def zapytania_o_nazwy(plik, limit=30):

@@ -37,11 +37,13 @@ def klient(tmp_path, monkeypatch):
         monkeypatch.setenv(k, "")
     monkeypatch.setattr(ustawienia, "PLIK_ENV", tmp_path / ".env")
     monkeypatch.setattr(pob.requests, "get", lambda *a, **k: pytest.fail("prawdziwe zapytanie do sieci"))
-    c = sqlite3.connect("sports_data.db")
+    Path("dane").mkdir()
+    c = sqlite3.connect("dane/sports_data.db")
     pob.setup_database(c)
     pob.zapisz_mecze(c, 39, 2026, [mecz(i, TERAZ - timedelta(days=20 - i), "FT", (i % 3, 1)) for i in range(6)])
     c.close()
-    Path("model_pilka.joblib").write_bytes(b"x")
+    Path("dane/model_pilka.joblib").write_bytes(b"x")
+    pob._limit.clear()
     monkeypatch.setattr(backend.cechy, "wczytaj_model", lambda p: Model())
     for f in (backend._model, backend._historia, backend._elo, backend._druzyny):
         f.cache_clear()
@@ -150,3 +152,30 @@ def test_szybkie_zapytanie_nie_czeka_na_limit(monkeypatch):
     monkeypatch.setattr(pob.requests, "get", lambda *a, **k: R())
     with pytest.raises(pob.StopApi):
         pob.zapytaj("x", {}, "k", czekaj=False)
+
+
+def test_ten_sam_mecz_recznie_i_z_api_to_jeden_wpis(tmp_path):
+    start = TERAZ + timedelta(hours=5)
+    d = Dziennik(tmp_path / "d.db")
+    reczny, _ = d.zapisz("pilka", "reczny:x", start, "A", "B", .5, .3, .2)
+    z_api, nowy = d.zapisz("pilka", 123, start + timedelta(hours=1), "A", "B", .1, .1, .8, "Liga")
+    assert not nowy and z_api["id"] == reczny["id"] and z_api["p_a"] == .5  # pierwsza prognoza zostaje
+    assert z_api["zewn_id"] == "123" and z_api["rozgrywki"] == "Liga"  # i da się ją rozliczyć automatycznie
+    assert d.zapisz("pilka", "reczny:y", start, "A", "B", .1, .1, .8)[0]["id"] == reczny["id"]
+    assert d.zapisz("pilka", 124, start + timedelta(days=90), "A", "B", .5, .3, .2)[1]  # rewanż to inny mecz
+    assert d.zapisz("pilka", 125, start, "B", "A", .5, .3, .2)[1]
+    assert len(d.lista()) == 3
+
+
+def test_podlaczenie_nie_ratuje_prognozy_zapisanej_po_rozpoczeciu(tmp_path):
+    d = Dziennik(tmp_path / "d.db")
+    d.zapisz("pilka", "reczny:x", TERAZ + timedelta(hours=5), "A", "B", .5, .3, .2)
+    w, nowy = d.zapisz("pilka", 123, TERAZ - timedelta(hours=1), "A", "B", .5, .3, .2)
+    assert not nowy and w["zewn_id"] == "reczny:x"
+
+
+def test_ostrzezenie_o_slabej_lidze(klient):
+    Path("dane/ocena_modelu.json").write_text(
+        '{"ligi": {"39": {"mecze": 90, "trafnosc": 0.34, "log_loss": 1.2, "log_loss_bazy": 1.1}}}')
+    r = klient.get("/pilka/prognoza", params={"dom_id": 1, "gosc_id": 2}).json()
+    assert "34% w 90 meczach" in r["ostrzezenia"][0]

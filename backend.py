@@ -73,6 +73,7 @@ def _elo(folder, stan):
 
 
 def pilka():
+    cechy.przygotuj_dane()
     for plik, rada in ((cechy.DB_NAME, "pobieranie_danych.py"), (cechy.MODEL_FILENAME, "analiza_model.py")):
         if not os.path.exists(plik):
             raise BrakKonfiguracji(f"Brak pliku {plik}. Uruchom: python {rada}")
@@ -156,6 +157,7 @@ def _druzyny(plik, zmieniono):
 
 def druzyny_w_bazie():
     """(drużyny z nazwami, liczba drużyn bez nazwy)"""
+    cechy.przygotuj_dane()
     if not os.path.exists(cechy.DB_NAME):
         raise BrakKonfiguracji(f"Brak pliku {cechy.DB_NAME}. Uruchom: python pobieranie_danych.py")
     with _blokada:
@@ -187,6 +189,7 @@ def pobierz_nazwy(postep=lambda ulamek: None):
     klucz = klucz_api("FOOTBALL_API_KEY")
     if not klucz:
         raise BrakKonfiguracji("Najpierw dodaj klucz API-Football.")
+    cechy.przygotuj_dane()
     pary = wyszukiwarka.zapytania_o_nazwy(cechy.DB_NAME)
     conn = sqlite3.connect(cechy.DB_NAME)
     try:
@@ -216,9 +219,22 @@ def sprawdz_klucz_pilka():
     return {"plan": s["subscription"]["plan"], "zuzyte": s["requests"]["current"], "limit": s["requests"]["limit_day"]}
 
 
+def uwagi_o_lidze(liga):
+    w = cechy.slabe_ligi().get(liga)
+    if not w:
+        return []
+    return [f"Ostrożnie: w tej lidze model w teście nie był lepszy od średnich szans "
+            f"(trafność {w['trafnosc'] * 100:.0f}% w {w['mecze']} meczach)."]
+
+
 @app.get("/pilka/prognoza", tags=["Piłka"])
 def pilka_prognoza(dom_id: int, gosc_id: int, dom: str = "Gospodarze", gosc: str = "Goście"):
-    return prognoza_pilka(dom_id, gosc_id, dom, gosc)
+    w = prognoza_pilka(dom_id, gosc_id, dom, gosc)
+    # Ligę znamy tylko wtedy, gdy obie drużyny grają na co dzień w tej samej.
+    ligi = {d["id"]: d["liga_id"] for d in druzyny_w_bazie()[0]}
+    if dom_id in ligi and ligi[dom_id] == ligi.get(gosc_id):
+        w["ostrzezenia"] = uwagi_o_lidze(ligi[dom_id]) + w["ostrzezenia"]
+    return w
 
 
 @app.get("/pilka/mecze", tags=["Piłka"])
@@ -239,7 +255,7 @@ def mecze_dnia(data: date | None = None):
             try:
                 p = prognoza_pilka(dom["id"], gosc["id"], dom["name"], gosc["name"])
                 wpis["prognoza"] = {k: p[k] for k in ("dom", "remis", "gosc")}
-                wpis["uwagi"] = p["ostrzezenia"]
+                wpis["uwagi"] = uwagi_o_lidze(m["league"]["id"]) + p["ostrzezenia"]
             except cechy.ZaMaloDanych as e:
                 wpis["uwagi"] = [str(e)]
         wynik.append(wpis)

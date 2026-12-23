@@ -10,29 +10,32 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
+from cechy import DB_NAME, przygotuj_dane
 from ustawienia import klucz as klucz_api
 
 API_HOST = "v3.football.api-sports.io"
-DB_NAME = "sports_data.db"
 ZAKONCZONE = {"FT", "AET", "PEN"}
 PRZERWA_S = 1
 PROBY = 3
 # API potrafi dodać statystyki z opóźnieniem; po tylu dniach przestajemy pytać.
 DNI_NA_STATYSTYKI = 7
 
-LIGI = {
-    39: [2023, 2024, 2025, 2026],   # Premier League
-    140: [2023, 2024, 2025, 2026],  # La Liga
-    61: [2023, 2024, 2025, 2026],   # Ligue 1
-    135: [2023, 2024, 2025, 2026],  # Serie A
-    94: [2023, 2024, 2025, 2026],   # Primeira Liga (Portugalia)
-    78: [2023, 2024, 2025, 2026],   # Bundesliga
-    106: [2023, 2024, 2025, 2026],  # Ekstraklasa
-    2: [2023, 2024, 2025, 2026],    # Liga Mistrzów
-    3: [2023, 2024, 2025, 2026],    # Liga Europy
-    848: [2023, 2024, 2025, 2026],  # Liga Konferencji
-    96: [2023, 2024, 2025, 2026],   # Puchar Portugalii (wcześniej błędnie: kwalifikacje Euro)
-    # --- Reprezentacje ---
+# Liga: pierwszy pobierany sezon. Kolejne sezony dochodzą same.
+LIGI_KLUBOWE = {
+    39: 2023,   # Premier League
+    140: 2023,  # La Liga
+    61: 2023,   # Ligue 1
+    135: 2023,  # Serie A
+    94: 2023,   # Primeira Liga (Portugalia)
+    78: 2023,   # Bundesliga
+    106: 2023,  # Ekstraklasa
+    2: 2023,    # Liga Mistrzów
+    3: 2023,    # Liga Europy
+    848: 2023,  # Liga Konferencji
+    96: 2023,   # Puchar Portugalii (wcześniej błędnie: kwalifikacje Euro)
+}
+# Turnieje nie są co roku, więc znane sezony wypisujemy; od 2027 pytamy o każdy rok.
+REPREZENTACJE = {
     1: [2022, 2026],                # Mistrzostwa Świata
     4: [2020, 2024],                # Euro
     5: [2023, 2025, 2026],          # Liga Narodów UEFA
@@ -41,6 +44,14 @@ LIGI = {
     38: [2023, 2024, 2025, 2026],   # Euro U21
     850: [2023, 2024, 2025, 2026],  # Kwalifikacje Euro U21
 }
+LIGI = LIGI_KLUBOWE.keys() | REPREZENTACJE.keys()
+MIESIAC_NOWEGO_SEZONU = 7
+# Ponowne uruchomienie tego samego dnia nie pyta znów o te same terminarze.
+GODZINY_WAZNOSCI = 6
+# Tyle zapytań dziennie zostawiamy na „Mecze dnia” i rozliczanie dziennika.
+REZERWA_ZAPYTAN = 10
+_limit = {}
+_przed_zapytaniem = None  # ustawia aktualizacja.py, żeby można było przerwać pobieranie
 
 STATYSTYKI = ["Shots on Goal", "Total Shots", "Ball Possession", "Total passes",
               "Fouls", "Corner Kicks", "expected_goals"]
@@ -59,6 +70,10 @@ def zapytaj(sciezka, params, klucz, czekaj=True):
 
     czekaj=False: jedna próba bez przerw, dla aplikacji, w której ktoś czeka na odpowiedź.
     """
+    if czekaj and _przed_zapytaniem:
+        _przed_zapytaniem()
+    if czekaj and _limit and time.monotonic() - _limit["kiedy"] < 600 and _limit["zostalo"] <= REZERWA_ZAPYTAN:
+        raise StopApi(f"Dzienny limit prawie wyczerpany. Ostatnie {_limit['zostalo']} zapytań zostaje na mecze dnia.")
     for _ in range(PROBY if czekaj else 1):
         if czekaj:
             time.sleep(PRZERWA_S)
@@ -85,6 +100,9 @@ def zapytaj(sciezka, params, klucz, czekaj=True):
         if r.status_code != 200:
             raise BladApi(f"HTTP {r.status_code}")
 
+        zostalo = r.headers.get("x-ratelimit-requests-remaining", "")
+        if zostalo.isdigit():
+            _limit.update(zostalo=int(zostalo), kiedy=time.monotonic())
         dane = r.json()
         bledy = dane.get("errors")
         if not bledy:
@@ -115,6 +133,8 @@ def setup_database(conn):
         FOREIGN KEY(match_id) REFERENCES matches(match_id)
     )""")
     conn.execute("CREATE TABLE IF NOT EXISTS teams (team_id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS fetched_seasons (
+        league_id INTEGER, season INTEGER, fetched_at TEXT NOT NULL, PRIMARY KEY (league_id, season))""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_stats_match ON match_stats(match_id)")
     kolumny = {w[1] for w in conn.execute("PRAGMA table_info(matches)")}
     if "stats_unavailable" not in kolumny:
@@ -187,16 +207,36 @@ def zapisz_statystyki(conn, match_id, match_date, odpowiedz, teraz=None):
     return True
 
 
-def sezony_do_pobrania(conn, rok):
-    """Najnowsze sezony najpierw; dawno zakończone pomijamy, jeśli już są w bazie."""
+def koniec_sezonu(liga, sezon):
+    """Od tej daty terminarz sezonu już się nie zmieni."""
+    if liga in LIGI_KLUBOWE:
+        return datetime(sezon + 1, MIESIAC_NOWEGO_SEZONU, 1, tzinfo=timezone.utc)
+    return datetime(sezon + 2, 1, 1, tzinfo=timezone.utc)  # eliminacje bywają rozciągnięte na dwa lata
+
+
+def sezony_do_pobrania(conn, teraz):
+    """Najnowsze sezony najpierw. Pomija zakończone i już pobrane oraz pobrane przed chwilą."""
+    biezacy = teraz.year if teraz.month >= MIESIAC_NOWEGO_SEZONU else teraz.year - 1
+    pary = [(liga, s) for liga, od in LIGI_KLUBOWE.items() for s in range(od, biezacy + 1)]
+    pary += [(liga, s) for liga, znane in REPREZENTACJE.items()
+             for s in [*znane, *range(2027, teraz.year + 1)]]
+
     w_bazie = set(conn.execute("SELECT DISTINCT league_id, season FROM matches"))
-    pary = [(liga, sezon) for liga, sezony in LIGI.items() for sezon in sezony
-            if sezon >= rok - 1 or (liga, sezon) not in w_bazie]
-    return sorted(pary, key=lambda p: -p[1])
+    pobrane = {(liga, s): datetime.fromisoformat(kiedy)
+               for liga, s, kiedy in conn.execute("SELECT league_id, season, fetched_at FROM fetched_seasons")}
+
+    def potrzebny(para):
+        koniec = koniec_sezonu(*para)
+        if para in pobrane:
+            return pobrane[para] < koniec and teraz - pobrane[para] > timedelta(hours=GODZINY_WAZNOSCI)
+        # Starsza baza nie ma zapisanych dat: dawne sezony są w niej kompletne.
+        return para not in w_bazie or teraz < koniec + timedelta(days=365)
+    return sorted(filter(potrzebny, pary), key=lambda p: -p[1])
 
 
 def aktualizuj_mecze(conn, klucz):
-    for liga, sezon in sezony_do_pobrania(conn, datetime.now(timezone.utc).year):
+    teraz = datetime.now(timezone.utc)
+    for liga, sezon in sezony_do_pobrania(conn, teraz):
         try:
             mecze = zapytaj("fixtures", {"league": liga, "season": sezon}, klucz)
         except StopApi:
@@ -207,6 +247,8 @@ def aktualizuj_mecze(conn, klucz):
         nazwa = mecze[0]["league"]["name"] if mecze else "brak meczów"
         print(f"Liga {liga} ({nazwa}), sezon {sezon}: zakończone mecze: "
               f"{zapisz_mecze(conn, liga, sezon, mecze)}")
+        conn.execute("INSERT OR REPLACE INTO fetched_seasons VALUES (?, ?, ?)", (liga, sezon, teraz.isoformat()))
+        conn.commit()
 
 
 def uzupelnij_statystyki(conn, klucz):
@@ -228,10 +270,13 @@ def uzupelnij_statystyki(conn, klucz):
         print(f"[{i}/{len(braki)}] mecz {match_id}: {'zapisano' if jest else 'brak statystyk w API'}")
 
 
-def main():
+def main(przed_zapytaniem=None):
+    global _przed_zapytaniem
+    _przed_zapytaniem = przed_zapytaniem
     klucz = klucz_api("FOOTBALL_API_KEY")
     if not klucz:
         raise SystemExit("BŁĄD: Brak klucza FOOTBALL_API_KEY w pliku .env")
+    przygotuj_dane()
     conn = sqlite3.connect(DB_NAME)
     try:
         setup_database(conn)

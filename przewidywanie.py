@@ -2,7 +2,7 @@ import requests
 from datetime import datetime
 
 import gemini
-from cechy import Historia, liczba, prognozuj, wczytaj_mecze, wczytaj_model
+from cechy import Historia, liczba, prognozuj, przygotuj_dane, wczytaj_mecze, wczytaj_model
 from ustawienia import klucz
 
 # --- Konfiguracja API ---
@@ -129,6 +129,7 @@ if __name__ == "__main__":
 
     if not API_KEY:
         raise SystemExit("BŁĄD: Brak klucza FOOTBALL_API_KEY w pliku .env")
+    przygotuj_dane()
     try:
         model = wczytaj_model()
     except FileNotFoundError:
