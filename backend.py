@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, BaseModel, Field
@@ -21,9 +20,10 @@ from pydantic import AwareDatetime, BaseModel, Field
 import cechy
 import pobieranie_danych as api_pilka
 import tenis
+import wyszukiwarka
 from dziennik import Dziennik
+from ustawienia import klucz as klucz_api
 
-load_dotenv()
 STREFA = ZoneInfo(os.environ.get("STREFA_CZASOWA", "Europe/Warsaw"))
 CACHE_S = 600  # terminarz trzymamy 10 minut, żeby oszczędzać limit zapytań
 NIEROZPOCZETE = {"NS", "TBD"}
@@ -32,6 +32,7 @@ ANULOWANE = {"CANC", "ABD", "AWD", "WO"}
 app = FastAPI(title="Analizy meczowe", description="Prognozy piłki nożnej i tenisa z dziennikiem skuteczności.")
 _blokada = threading.Lock()
 _terminarz = {}
+_szukane_w_api = {}
 
 
 class BrakKonfiguracji(Exception):
@@ -91,9 +92,10 @@ def dziennik():
 
 
 def zapytaj_pilka(sciezka, params):
-    klucz = os.environ.get("FOOTBALL_API_KEY")
+    klucz = klucz_api("FOOTBALL_API_KEY")
     if not klucz:
-        raise BrakKonfiguracji("Brak klucza FOOTBALL_API_KEY w pliku .env")
+        raise BrakKonfiguracji("Brak klucza API-Football. Dodaj go w Ustawieniach aplikacji "
+                               "albo w pliku .env jako FOOTBALL_API_KEY.")
     return api_pilka.zapytaj(sciezka, params, klucz, czekaj=False)
 
 
@@ -118,7 +120,7 @@ def dzisiaj():
 @app.get("/stan", tags=["Stan"])
 def stan():
     """Co jest skonfigurowane i jak świeże są dane."""
-    wynik = {"klucz_pilka": bool(os.environ.get("FOOTBALL_API_KEY")),
+    wynik = {"klucz_pilka": bool(klucz_api("FOOTBALL_API_KEY")),
              "pilka": {"gotowa": False}, "tenis": {"gotowy": False}}
     try:
         _, historia = pilka()
@@ -147,21 +149,71 @@ def prognoza_pilka(dom_id, gosc_id, dom, gosc):
             "h2h": dict(zip(("mecze", "wygrane_dom", "remisy", "wygrane_gosc"), w["h2h"]))}
 
 
+@lru_cache(maxsize=1)
+def _druzyny(plik, zmieniono):
+    return wyszukiwarka.wczytaj_druzyny(plik)
+
+
+def druzyny_w_bazie():
+    """(drużyny z nazwami, liczba drużyn bez nazwy)"""
+    if not os.path.exists(cechy.DB_NAME):
+        raise BrakKonfiguracji(f"Brak pliku {cechy.DB_NAME}. Uruchom: python pobieranie_danych.py")
+    with _blokada:
+        return _druzyny(cechy.DB_NAME, os.stat(cechy.DB_NAME).st_mtime_ns)
+
+
 @app.get("/pilka/druzyny", tags=["Piłka"])
-def druzyny(szukaj: str = Query(min_length=3, max_length=50)):
-    """Najpierw szuka w bazie (bez zużywania limitu), potem w API-Football."""
-    conn = sqlite3.connect(f"file:{cechy.DB_NAME}?mode=ro", uri=True)
+def druzyny(szukaj: str = Query(min_length=2, max_length=50)):
+    """Szuka w bazie (polskie znaki i literówki nie przeszkadzają), a gdy nic nie znajdzie, w API-Football."""
+    znane, bez_nazwy = druzyny_w_bazie()
+    wynik = wyszukiwarka.szukaj(znane, szukaj)
+    fraza = wyszukiwarka.uprosc(szukaj)
+    # Gdy baza zna wszystkie nazwy, drużyna spoza niej i tak nie dostałaby prognozy.
+    if wynik or not bez_nazwy or len(fraza) < 3:
+        return wynik
+    if fraza not in _szukane_w_api:
+        znalezione = zapytaj_pilka("teams", {"search": fraza})
+        if len(_szukane_w_api) > 500:
+            _szukane_w_api.clear()
+        _szukane_w_api[fraza] = [(t["team"]["id"], t["team"]["name"], t["team"].get("country") or "") for t in znalezione]
+    _, historia = pilka()
+    wynik = [{"id": i, "nazwa": n, "liga": kraj, "mecze": None,
+              "prognoza": historia.liczba_meczow(i) >= cechy.N_MATCHES_FORM} for i, n, kraj in _szukane_w_api[fraza]]
+    return sorted(wynik, key=lambda d: not d["prognoza"])
+
+
+def pobierz_nazwy(postep=lambda ulamek: None):
+    """Uzupełnia w bazie nazwy drużyn. Przerwane (np. limitem) można później dokończyć."""
+    klucz = klucz_api("FOOTBALL_API_KEY")
+    if not klucz:
+        raise BrakKonfiguracji("Najpierw dodaj klucz API-Football.")
+    pary = wyszukiwarka.zapytania_o_nazwy(cechy.DB_NAME)
+    conn = sqlite3.connect(cechy.DB_NAME)
     try:
-        # Porównanie w Pythonie, bo lower() w SQLite nie zna polskich liter.
-        lokalne = [(i, n) for i, n in conn.execute("SELECT team_id, name FROM teams ORDER BY name")
-                   if szukaj.casefold() in n.casefold()][:20]
-    except sqlite3.OperationalError:
-        lokalne = []  # baza sprzed dodania tabeli teams
+        api_pilka.setup_database(conn)
+        for i, (liga, sezon) in enumerate(pary, 1):
+            try:
+                odpowiedz = api_pilka.zapytaj("teams", {"league": liga, "season": sezon}, klucz)
+            except api_pilka.StopApi:
+                raise
+            except api_pilka.BladApi:
+                odpowiedz = []  # np. sezon poza planem; pozostałe ligi mogą się udać
+            conn.executemany("INSERT INTO teams VALUES (?, ?) ON CONFLICT(team_id) DO UPDATE SET name = excluded.name",
+                             [(t["team"]["id"], t["team"]["name"]) for t in odpowiedz])
+            conn.commit()
+            postep(i / len(pary))
     finally:
         conn.close()
-    if lokalne:
-        return [{"id": i, "nazwa": n} for i, n in lokalne]
-    return [{"id": t["team"]["id"], "nazwa": t["team"]["name"]} for t in zapytaj_pilka("teams", {"search": szukaj})]
+    znane, bez_nazwy = druzyny_w_bazie()
+    return {"z_nazwa": len(znane), "bez_nazwy": bez_nazwy}
+
+
+def sprawdz_klucz_pilka():
+    """Plan i zużycie limitu; to zapytanie nie wlicza się do limitu API-Football."""
+    s = zapytaj_pilka("status", {})
+    if not isinstance(s, dict):
+        raise api_pilka.BladApi("nieoczekiwana odpowiedź")
+    return {"plan": s["subscription"]["plan"], "zuzyte": s["requests"]["current"], "limit": s["requests"]["limit_day"]}
 
 
 @app.get("/pilka/prognoza", tags=["Piłka"])

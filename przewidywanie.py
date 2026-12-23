@@ -1,29 +1,17 @@
-import os
 import requests
 from datetime import datetime
-from dotenv import load_dotenv
-import google.generativeai as genai
 
+import gemini
 from cechy import Historia, liczba, prognozuj, wczytaj_mecze, wczytaj_model
-
-# Wczytanie zmiennych środowiskowych z pliku .env
-load_dotenv()
+from ustawienia import klucz
 
 # --- Konfiguracja API ---
-API_KEY = os.environ.get("FOOTBALL_API_KEY")
+API_KEY = klucz("FOOTBALL_API_KEY")
 API_HOST = "v3.football.api-sports.io"
 headers = {
     'x-rapidapi-host': API_HOST,
     'x-rapidapi-key': API_KEY
 }
-
-# --- Konfiguracja AI ---
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
-    ai_model = genai.GenerativeModel('gemini-2.5-flash')
-else:
-    ai_model = None
 
 def find_team_id_by_name(team_name_query):
     print(f"\nWyszukiwanie ID dla: '{team_name_query}'...")
@@ -80,7 +68,7 @@ def find_team_id_by_name(team_name_query):
         return None
 
 def generate_ai_commentary(home_team_name, away_team_name, w):
-    if not ai_model:
+    if not klucz("GEMINI_API_KEY"):
         return "Moduł AI wyłączony. Brak klucza GEMINI_API_KEY w pliku .env."
 
     fd, fg = w["forma_dom"], w["forma_gosc"]
@@ -105,11 +93,7 @@ def generate_ai_commentary(home_team_name, away_team_name, w):
     Na podstawie tych danych, napisz krótki (maksymalnie 3 akapity), profesjonalny komentarz analityczny dotyczący tego, jak może przebiegać spotkanie. Nie wymyślaj dodatkowych statystyk. Zwróć uwagę na wskaźnik xG.
     """
     
-    try:
-        response = ai_model.generate_content(prompt)
-        return response.text
-    except Exception as e:
-        return f"Wystąpił błąd podczas generowania komentarza AI: {str(e)}"
+    return gemini.komentarz(prompt)
 
 def predict_match(model, historia, home_id, away_id, home_name, away_name):
     try:

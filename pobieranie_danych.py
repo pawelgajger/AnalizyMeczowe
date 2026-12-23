@@ -4,13 +4,13 @@ Można uruchamiać codziennie i przerwać w dowolnej chwili. Najpierw aktualizuj
 wyniki, potem uzupełnia brakujące statystyki od najnowszych meczów. Gdy skończy
 się dzienny limit zapytań, następne uruchomienie dokończy resztę.
 """
-import os
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 
 import requests
-from dotenv import load_dotenv
+
+from ustawienia import klucz as klucz_api
 
 API_HOST = "v3.football.api-sports.io"
 DB_NAME = "sports_data.db"
@@ -229,8 +229,7 @@ def uzupelnij_statystyki(conn, klucz):
 
 
 def main():
-    load_dotenv()
-    klucz = os.environ.get("FOOTBALL_API_KEY")
+    klucz = klucz_api("FOOTBALL_API_KEY")
     if not klucz:
         raise SystemExit("BŁĄD: Brak klucza FOOTBALL_API_KEY w pliku .env")
     conn = sqlite3.connect(DB_NAME)

@@ -12,7 +12,6 @@ APP = str(Path(__file__).resolve().parents[1] / "app.py")
 
 @pytest.fixture
 def app(klient, monkeypatch):
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     import streamlit_searchbox
     monkeypatch.setattr(streamlit_searchbox, "st_searchbox",
                         lambda f, key, **k: (1, "Łódź") if key == "home_search" else (2, "Beta"))
@@ -34,7 +33,7 @@ def klik(app, napis):
 def test_wszystkie_strony_dzialaja_bez_kluczy(app):
     assert not app.exception
     strona(app, "📅 Mecze dnia")
-    assert "FOOTBALL_API_KEY" in klik(app, "Pokaż mecze").error[0].value
+    assert "Ustawieniach" in klik(app, "Pokaż mecze").error[0].value
     assert "czeka na dane" in strona(app, "🎾 Tenis").info[0].value
     assert "pusty" in strona(app, "📒 Dziennik").info[0].value
 

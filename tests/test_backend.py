@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import backend
 import pobieranie_danych as pob
+import ustawienia
 from dziennik import Dziennik
 
 TERAZ = datetime.now(timezone.utc)
@@ -32,7 +33,9 @@ def mecz(i, start, status="NS", gole=(None, None), po90=None, dom=1, gosc=2, lig
 def klient(tmp_path, monkeypatch):
     """Pusty folder roboczy z małą bazą; żadne żądanie nie wychodzi do sieci."""
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("FOOTBALL_API_KEY", raising=False)
+    for k in ustawienia.KLUCZE:  # monkeypatch przywróci je po teście
+        monkeypatch.setenv(k, "")
+    monkeypatch.setattr(ustawienia, "PLIK_ENV", tmp_path / ".env")
     monkeypatch.setattr(pob.requests, "get", lambda *a, **k: pytest.fail("prawdziwe zapytanie do sieci"))
     c = sqlite3.connect("sports_data.db")
     pob.setup_database(c)
@@ -40,9 +43,10 @@ def klient(tmp_path, monkeypatch):
     c.close()
     Path("model_pilka.joblib").write_bytes(b"x")
     monkeypatch.setattr(backend.cechy, "wczytaj_model", lambda p: Model())
-    for f in (backend._model, backend._historia, backend._elo):
+    for f in (backend._model, backend._historia, backend._elo, backend._druzyny):
         f.cache_clear()
     backend._terminarz.clear()
+    backend._szukane_w_api.clear()
     return TestClient(backend.app)
 
 
@@ -52,8 +56,8 @@ def api(monkeypatch):
     monkeypatch.setenv("FOOTBALL_API_KEY", "k")
     stan = {"zapytania": [], "odp": []}
 
-    def zapytaj(sciezka, params, klucz, czekaj):
-        assert czekaj is False
+    def zapytaj(sciezka, params, klucz, czekaj=True):
+        assert czekaj is False or sciezka == "teams"
         stan["zapytania"].append((sciezka, params))
         return stan["odp"]
     monkeypatch.setattr(pob, "zapytaj", zapytaj)
@@ -69,8 +73,9 @@ def test_bez_klucza_i_danych_tenisa_dziala_reszta(klient):
     assert (p["dom"], p["remis"], p["gosc"]) == (0.5, 0.3, 0.2)
     assert p["forma_dom"]["xg"] is None  # NaN nie jest poprawnym JSON-em
     assert klient.get("/pilka/prognoza", params={"dom_id": 1, "gosc_id": 9}).status_code == 422
-    assert klient.get("/pilka/druzyny", params={"szukaj": "bet"}).json() == [{"id": 2, "nazwa": "Beta"}]
-    assert klient.get("/pilka/druzyny", params={"szukaj": "łódź"}).json() == [{"id": 1, "nazwa": "Łódź"}]
+    assert klient.get("/pilka/druzyny", params={"szukaj": "bet"}).json()[0]["id"] == 2
+    assert klient.get("/pilka/druzyny", params={"szukaj": "łódź"}).json() == [
+        {"id": 1, "nazwa": "Łódź", "liga": "Premier League", "mecze": 6, "prognoza": True}]
 
 
 def test_blad_api_to_502(klient, monkeypatch):

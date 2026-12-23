@@ -2,26 +2,20 @@
 
 Korzysta bezpośrednio z funkcji backend.py, więc serwera API nie trzeba uruchamiać.
 """
-import os
 from datetime import datetime, time, timedelta
 
-import google.generativeai as genai
 import streamlit as st
 from streamlit_searchbox import st_searchbox
 
 import backend
+import gemini
+import ustawienia
 from cechy import liczba
 from pobieranie_danych import BladApi
 
 st.set_page_config(page_title="⚽🎾 Analizy meczowe", layout="wide")
 
 BLEDY = (backend.BrakKonfiguracji, BladApi, FileNotFoundError, ValueError)
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
-    ai_model = genai.GenerativeModel("gemini-2.5-flash")
-else:
-    ai_model = None
 
 
 def procent(p):
@@ -51,13 +45,15 @@ def formularz_zapisu(klucz, zapisz):
 
 def szukaj_druzyn(tekst):
     st.session_state.pop("blad_szukania", None)
-    if not tekst or len(tekst) < 3:
+    if not tekst or len(tekst.strip()) < 2:
         return []
     try:
-        return [(d["nazwa"], (d["id"], d["nazwa"])) for d in backend.druzyny(tekst)]
+        znalezione = backend.druzyny(tekst.strip())
     except BLEDY as e:
         st.session_state["blad_szukania"] = str(e)
         return []
+    return [(d["nazwa"] + (f" · {d['liga']}" if d["liga"] else "") + ("" if d["prognoza"] else " · za mało meczów"),
+             (d["id"], d["nazwa"])) for d in znalezione]
 
 
 def komentarz_ai(dom, gosc, w):
@@ -70,10 +66,7 @@ def komentarz_ai(dom, gosc, w):
         f"Śr. gole {gosc}: {liczba_lub_brak(fg['goals_scored'])}, xG: {liczba_lub_brak(fg['xg'])}. "
         f"H2H u gospodarza (wygrane-remisy-porażki {dom}): {h['wygrane_dom']}-{h['remisy']}-{h['wygrane_gosc']}. "
         "Krótki komentarz analityczny. Nie wymyślaj dodatkowych statystyk.")
-    try:
-        return ai_model.generate_content(prompt).text
-    except Exception as e:
-        return f"Komentarz AI niedostępny: {e}"
+    return gemini.komentarz(prompt)
 
 
 def liczba_lub_brak(x):
@@ -81,14 +74,23 @@ def liczba_lub_brak(x):
 
 
 def strona_mecz():
-    st.caption("Wpisz co najmniej 3 litery nazwy drużyny i wybierz ją z listy.")
+    try:
+        znane, bez_nazwy = backend.druzyny_w_bazie()
+    except BLEDY as e:
+        st.error(str(e))
+        return
+    if not znane and not ustawienia.klucz("FOOTBALL_API_KEY"):
+        st.info("Wyszukiwarka nie zna jeszcze nazw drużyn. Dodaj klucz API-Football na stronie ⚙️ Ustawienia.")
+    elif bez_nazwy > len(znane):
+        st.info("Na stronie ⚙️ Ustawienia pobierz nazwy drużyn. Wyszukiwanie będzie szybsze i nie zużyje limitu API.")
+    st.caption("Zacznij pisać nazwę. Polskie znaki i drobne literówki nie przeszkadzają.")
     k1, k2 = st.columns(2)
     with k1:
         st.markdown("**GOSPODARZ**")
-        dom = st_searchbox(szukaj_druzyn, key="home_search", placeholder="Wpisz np. Real...")
+        dom = st_searchbox(szukaj_druzyn, key="home_search", placeholder="np. Real Madryt", debounce=400)
     with k2:
         st.markdown("**GOŚĆ**")
-        gosc = st_searchbox(szukaj_druzyn, key="away_search", placeholder="Wpisz np. Barcelona...")
+        gosc = st_searchbox(szukaj_druzyn, key="away_search", placeholder="np. Barcelona", debounce=400)
     if "blad_szukania" in st.session_state:
         st.warning(f"Wyszukiwanie drużyn: {st.session_state['blad_szukania']}")
 
@@ -100,7 +102,7 @@ def strona_mecz():
             try:
                 with st.spinner("Analizuję..."):
                     w = backend.prognoza_pilka(dom[0], gosc[0], dom[1], gosc[1])
-                    st.session_state["analiza"] = (dom, gosc, w, komentarz_ai(dom[1], gosc[1], w) if ai_model else None)
+                    st.session_state["analiza"] = (dom, gosc, w, komentarz_ai(dom[1], gosc[1], w) if ustawienia.klucz("GEMINI_API_KEY") else None)
             except BLEDY as e:
                 st.warning(str(e))
 
@@ -123,7 +125,7 @@ def strona_mecz():
         st.markdown("### 🤖 Komentarz AI (Gemini)")
         st.info(komentarz)
     else:
-        st.caption("Komentarz AI jest wyłączony: brak GEMINI_API_KEY w pliku .env.")
+        st.caption("Komentarz AI jest wyłączony. Klucz Gemini dodasz na stronie ⚙️ Ustawienia.")
     formularz_zapisu("pilka", lambda start, rozgrywki: backend.zapisz_pilke(backend.NowaPilka(
         dom_id=dom_id, gosc_id=gosc_id, dom=dom, gosc=gosc, start=start, rozgrywki=rozgrywki)))
 
@@ -279,8 +281,85 @@ def strona_dziennik():
     edycja_wpisu(wpisy)
 
 
+# --- Ustawienia ---
+
+def sprawdz_pilke():
+    k = backend.sprawdz_klucz_pilka()
+    return f"Klucz działa. Plan {k['plan']}, dziś zużyto {k['zuzyte']} z {k['limit']} zapytań."
+
+
+def sprawdz_gemini():
+    try:
+        return f"Klucz działa. Model: {gemini.sprawdz()}."
+    except Exception as e:  # biblioteka Google ma wiele rodzajów błędów
+        raise ValueError(f"Gemini: {e}")
+
+
+def pole_klucza(nazwa, tytul, opis, sprawdz):
+    jest = ustawienia.klucz(nazwa) is not None
+    with st.container(border=True):
+        st.markdown(f"**{tytul}** · {'✅ zapisany' if jest else '➖ brak'}")
+        st.caption(opis)
+        with st.form(f"klucz_{nazwa}", clear_on_submit=True, border=False):
+            wartosc = st.text_input("Nowy klucz", type="password", autocomplete="off",
+                                    placeholder="Wklej, aby zastąpić obecny" if jest else "Wklej klucz")
+            zapisano = st.form_submit_button("Zapisz klucz")
+        if zapisano:
+            try:
+                ustawienia.zapisz_klucz(nazwa, wartosc)
+            except (ValueError, OSError) as e:
+                st.error(str(e))
+            else:
+                st.session_state["po_zapisie"] = nazwa
+                st.rerun()
+        if not jest:
+            return
+        k1, k2 = st.columns(2)
+        test = k1.button("Sprawdź klucz", key=f"test_{nazwa}", width="stretch")
+        if k2.button("Usuń klucz", key=f"usun_{nazwa}", width="stretch"):
+            ustawienia.usun_klucz(nazwa)
+            st.rerun()
+        # Nowy klucz sprawdzamy od razu, żeby pomyłka wyszła tutaj, a nie przy meczu.
+        if test or st.session_state.pop("po_zapisie" if st.session_state.get("po_zapisie") == nazwa else "-", None):
+            try:
+                with st.spinner("Sprawdzam..."):
+                    st.success(sprawdz())
+            except BLEDY as e:
+                st.error(f"Klucz jest zapisany, ale sprawdzenie się nie udało. {e}")
+
+
+def strona_ustawienia():
+    st.caption("Klucze są zapisane tylko na tym komputerze, w pliku .env, którego git nie wysyła. "
+               "Aplikacja nigdy nie pokazuje zapisanego klucza.")
+    k1, k2 = st.columns(2)
+    with k1:
+        pole_klucza("FOOTBALL_API_KEY", "⚽ API-Football", "Mecze dnia, nazwy drużyn i wyniki. "
+                    "Klucz znajdziesz na dashboard.api-football.com.", sprawdz_pilke)
+    with k2:
+        pole_klucza("GEMINI_API_KEY", "🤖 Google Gemini", "Komentarze AI (opcjonalnie). "
+                    "Klucz utworzysz na aistudio.google.com/apikey.", sprawdz_gemini)
+
+    st.markdown("#### Nazwy drużyn")
+    try:
+        znane, bez_nazwy = backend.druzyny_w_bazie()
+        pary = backend.wyszukiwarka.zapytania_o_nazwy(backend.cechy.DB_NAME) if bez_nazwy else []
+    except BLEDY as e:
+        st.error(str(e))
+        return
+    st.write(f"Wyszukiwarka zna {len(znane)} z {len(znane) + bez_nazwy} drużyn w bazie.")
+    if not pary:
+        return
+    if st.button(f"Pobierz brakujące nazwy (do {len(pary)} zapytań)", disabled=not ustawienia.klucz("FOOTBALL_API_KEY")):
+        pasek = st.progress(0.0, "Pobieram nazwy. Przy limicie na minutę może to potrwać kilka minut.")
+        try:
+            w = backend.pobierz_nazwy(pasek.progress)
+            st.success(f"Gotowe. Wyszukiwarka zna {w['z_nazwa']} drużyn, bez nazwy zostało {w['bez_nazwy']}.")
+        except BLEDY as e:
+            st.error(f"Przerwano: {e} Pobrane nazwy są zapisane, resztę możesz pobrać później.")
+
+
 STRONY = {"⚽ Mecz": strona_mecz, "📅 Mecze dnia": strona_mecze_dnia,
-          "🎾 Tenis": strona_tenis, "📒 Dziennik": strona_dziennik}
+          "🎾 Tenis": strona_tenis, "📒 Dziennik": strona_dziennik, "⚙️ Ustawienia": strona_ustawienia}
 
 st.title("Analizy meczowe")
 # Zwykłe zakładki uruchamiałyby kod wszystkich stron naraz.
